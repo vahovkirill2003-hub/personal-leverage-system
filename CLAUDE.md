@@ -7,7 +7,7 @@
 1. `docs/10-decisions-log-v2.1.md` — продуктовые решения `PLS-001`–`PLS-066` (неизменны) и `PLS-068`
 2. `docs/01…05-*-v2.md` — продуктовый baseline
 3. `docs/11-technical-architecture-v1.1.md` — архитектура
-4. `docs/26-implementation-stage-decision-log-v0.3.md` — решения стадии реализации начиная с `PLS-067`
+4. `docs/26-implementation-stage-decision-log-v0.4.md` — решения стадии реализации начиная с `PLS-067`
 5. `docs/14…22` — технические спецификации
 6. `docs/25` — task breakdown
 
@@ -16,7 +16,7 @@
 ## Владение решениями PLS
 
 - `docs/10` владеет продуктовыми решениями `PLS-001`–`PLS-066` и `PLS-068` (`10 v2.1`).
-- `docs/26` владеет решениями стадии реализации `PLS-067` и `PLS-069`–`PLS-075`.
+- `docs/26` владеет решениями стадии реализации `PLS-067` и `PLS-069`–`PLS-076`.
 - Номера `PLS-*` сквозные: занятый в одном журнале номер недоступен в другом, но внутри одного журнала номера подряд не идут.
 
 ## Версии документов
@@ -26,7 +26,7 @@
 | Data Model and Persistence | `docs/14…v0.4.md` | `14…v0.md`, `14…v0.1.md`, `14…v0.2.md`, `14…v0.3.md` |
 | State/Gate/Authority | `docs/17…v0.3.md` | `17…v0.md`, `17…v0.1.md`, `17…v0.2.md` |
 | Task Breakdown | `docs/25…v0.2.md` | `25…v0.md`, `25…v0.1.md` |
-| Журнал стадии реализации | `docs/26…v0.3.md` | `26…v0.md`, `26…v0.1.md`, `26…v0.2.md` |
+| Журнал стадии реализации | `docs/26…v0.4.md` | `26…v0.md`, `26…v0.1.md`, `26…v0.2.md`, `26…v0.3.md` |
 | Product State Machine | `docs/03-state-machine-v2.1.md` | `03…v2.md` |
 | Журнал продуктовых решений | `docs/10-decisions-log-v2.1.md` | `10…v2.md` |
 | Акт приёмки baseline | `docs/09…v0.1.md` | `09…v0.md` |

@@ -36,4 +36,5 @@ cba9aa85d5dde29d287e4c053889bb251aadbdc5e9d180165c1f3d82f273ceea  20-security-th
 3296fe24e6ca8f823c0359cee5a9c49629fc6cc8897f6e8f843b61951ba6c5fb  26-implementation-stage-decision-log-v0.1.md
 94087813ef5517a4a3861c5313616a8d29b1df6c81a84b32b964e601d6508bb6  26-implementation-stage-decision-log-v0.2.md
 88454f671b8998aebccc2881cc6023384cf2cb9eb2e37385cb0c5f1f3600b9df  26-implementation-stage-decision-log-v0.3.md
+77c1510591ccd656c8c55c14957ff650a6c00c568f70a530fd4c9c485c317f37  26-implementation-stage-decision-log-v0.4.md
 2a17cb2d420ffd4c967e325eee76c378dd0b877172e10881184e9783a7aab3de  26-implementation-stage-decision-log-v0.md

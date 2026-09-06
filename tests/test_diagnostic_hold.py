@@ -535,12 +535,14 @@ def test_i10_a_hold_does_not_move_time(db: psycopg.Connection) -> None:
     #    accumulated timers oldest-first, which is what `17` §5 requires of it.
     assert [kind for kind, _ in overdue] == ["SYNTHETIC_EARLY", "SYNTHETIC_LATE"]
 
-    # 2. Materialization preserves that order in the ledger. The timestamps are
-    #    made distinct on purpose: UUIDv7 orders by millisecond, so two events
-    #    written inside the same millisecond are separated only by their random
-    #    tail. Relying on that would assert the tie-break rather than the
-    #    ordering, and it is what made an earlier version of this fail on a
-    #    faster runner. A real materializer produces them at distinct times.
+    # 2. Read-back preserves the order the events were written in, when their
+    #    timestamps differ. UUIDv7 orders by millisecond, so two events written
+    #    inside one millisecond are separated only by their random tail;
+    #    relying on that asserted the tie-break rather than any ordering, and
+    #    is what made an earlier version of this fail on a faster runner. The
+    #    timestamps below are set apart to remove that ambiguity. This
+    #    establishes the read-back property alone — it says nothing about the
+    #    times a real materializer would produce.
     with db.cursor() as cursor:
         for offset, (kind, _) in enumerate(overdue):
             append_event(
@@ -562,10 +564,11 @@ def test_i10_a_hold_does_not_move_time(db: psycopg.Connection) -> None:
         ).fetchall()
     assert [p for (p,) in fired] == ["held:SYNTHETIC_EARLY", "held:SYNTHETIC_LATE"]
 
-    # 3. NOT checked here: that a running scheduler consumes them in this order
-    #    after the exit. TB-11 has no scheduler to observe — durable timers,
-    #    claims and the overdue scan belong to TB-29, and asserting it against a
-    #    loop written by this test would prove nothing about the system.
+    # 3. NOT checked here, and open until TB-29: that a running scheduler
+    #    actually consumes the accumulated timers in this order after the exit.
+    #    TB-11 has no scheduler to observe — durable timers, claims and the
+    #    overdue scan belong to TB-29 — and asserting it against a loop written
+    #    by this test would prove nothing about the system.
 
 
 # --- T18: monitor finds the divergence, recovery clears it ------------------
@@ -905,3 +908,192 @@ def test_recompute_restores_a_terminal_case_consistently(db: psycopg.Connection)
         facts = load_case_facts(cursor, case_id, lock=False)
     assert facts.diagnostic_hold is False
     assert facts.case_version == 2, "the exit did not advance the projection either"
+
+
+# --- PLS-076: the monitor raises its own notification, and nothing else ------
+
+
+def monitor_connection(dsn: str) -> psycopg.Connection:
+    """A connection acting as `pls_monitor`, as the scheduler process would."""
+    connection = psycopg.connect(dsn)
+    with connection.cursor() as cursor:
+        cursor.execute("SET ROLE pls_monitor")
+    connection.commit()
+    return connection
+
+
+def test_pls076_scan_and_hold_under_the_monitor_role_is_visible_elsewhere(
+    migrated_database: str,
+) -> None:
+    """The whole entry runs under the role that will run it in production.
+
+    Earlier tests exercised the monitor's privileges statement by statement and
+    the entry itself as a superuser, which is exactly how the outbox write went
+    unnoticed: no single statement was wrong, and the combination was never run
+    under the role that has to perform it. Read back on a second connection,
+    after the monitor's own is closed, so nothing uncommitted can be mistaken
+    for a hold.
+    """
+    setup = psycopg.connect(migrated_database)
+    case_id = seed_case(setup)
+    commit_transition(setup, case_id, "EVIDENCE_COLLECTION", 1)
+    setup.close()
+
+    monitor = monitor_connection(migrated_database)
+    try:
+        held = [d for d in invariant_monitor.scan_and_hold(monitor) if d.case_id == case_id]
+        assert len(held) == 1
+    finally:
+        monitor.close()
+
+    observer = psycopg.connect(migrated_database)
+    try:
+        with observer.cursor() as cursor:
+            facts = load_case_facts(cursor, case_id, lock=False)
+            event_type = cursor.execute(
+                "SELECT type FROM event WHERE id = %s", (facts.reason_event_id,)
+            ).fetchone()
+            kind, created_by = cursor.execute(
+                "SELECT kind, created_tx_event_id FROM outbox WHERE case_id = %s", (case_id,)
+            ).fetchone()
+        assert facts.diagnostic_hold is True
+        assert event_type == ("DIAGNOSTIC_HOLD_ENTERED",)
+        assert kind == "informational"
+        assert created_by == facts.reason_event_id, "the notification names its own hold event"
+    finally:
+        observer.close()
+
+
+def test_pls076_a_decision_notification_from_the_monitor_is_refused(
+    migrated_database: str,
+) -> None:
+    """`PLS-076`: the monitor may raise the alarm, not ask Кирилл to decide."""
+    setup = psycopg.connect(migrated_database)
+    case_id = seed_case(setup)
+    setup.close()
+
+    monitor = monitor_connection(migrated_database)
+    try:
+        with monitor.cursor() as cursor:
+            event_id = append_event(
+                cursor,
+                EventRecord(type="DIAGNOSTIC_HOLD_ENTERED", actor_type="system", case_id=case_id),
+            )
+            with pytest.raises(psycopg.Error):
+                cursor.execute(
+                    """
+                    INSERT INTO outbox
+                      (id, logical_notification_id, case_id, kind, payload_ref,
+                       created_tx_event_id)
+                    VALUES (%s, %s, %s, 'decision', 'synthetic', %s)
+                    """,
+                    (uuid7(), f"synthetic-decision-{case_id}", case_id, event_id),
+                )
+        monitor.rollback()
+    finally:
+        monitor.close()
+
+
+def test_pls076_a_notification_on_a_foreign_event_is_refused(
+    migrated_database: str,
+) -> None:
+    """The notification must name a hold event of its own case.
+
+    Two ways to get that wrong are checked: an event belonging to another case,
+    and an event of this case that is not a hold event at all.
+    """
+    setup = psycopg.connect(migrated_database)
+    mine = seed_case(setup)
+    other = seed_case(setup)
+    with setup.cursor() as cursor:
+        foreign_event = append_event(
+            cursor,
+            EventRecord(type="DIAGNOSTIC_HOLD_ENTERED", actor_type="system", case_id=other),
+        )
+        unrelated_event = append_event(
+            cursor, EventRecord(type="SYNTHETIC_OTHER", actor_type="system", case_id=mine)
+        )
+    setup.commit()
+    setup.close()
+
+    monitor = monitor_connection(migrated_database)
+    try:
+        for label, event_id in (("foreign case", foreign_event), ("not a hold", unrelated_event)):
+            with monitor.cursor() as cursor, pytest.raises(psycopg.Error):
+                cursor.execute(
+                    """
+                    INSERT INTO outbox
+                      (id, logical_notification_id, case_id, kind, payload_ref,
+                       created_tx_event_id)
+                    VALUES (%s, %s, %s, 'informational', 'synthetic', %s)
+                    """,
+                    (uuid7(), f"synthetic-{label}-{mine}", mine, event_id),
+                )
+            monitor.rollback()
+    finally:
+        monitor.close()
+
+
+def test_pls076_a_refused_notification_rolls_back_the_whole_hold(
+    migrated_database: str,
+) -> None:
+    """`14` §3.3 makes event and notification one transaction; so is the failure.
+
+    A hold left standing behind a notification that was refused would be the
+    worst of both: the case blocked, and nobody told why.
+    """
+    setup = psycopg.connect(migrated_database)
+    case_id = seed_case(setup)
+    setup.close()
+
+    monitor = monitor_connection(migrated_database)
+    try:
+        with monitor.cursor() as cursor:
+            event_id = append_event(
+                cursor,
+                EventRecord(type="DIAGNOSTIC_HOLD_ENTERED", actor_type="system", case_id=case_id),
+            )
+            cursor.execute(
+                "UPDATE case_record SET diagnostic_hold = true, reason_event_id = %s WHERE id = %s",
+                (event_id, case_id),
+            )
+            with pytest.raises(psycopg.Error):
+                cursor.execute(
+                    """
+                    INSERT INTO outbox
+                      (id, logical_notification_id, case_id, kind, payload_ref,
+                       created_tx_event_id)
+                    VALUES (%s, %s, %s, 'decision', 'synthetic', %s)
+                    """,
+                    (uuid7(), f"synthetic-rollback-{case_id}", case_id, event_id),
+                )
+        monitor.rollback()
+    finally:
+        monitor.close()
+
+    observer = psycopg.connect(migrated_database)
+    try:
+        with observer.cursor() as cursor:
+            facts = load_case_facts(cursor, case_id, lock=False)
+            events = cursor.execute(
+                "SELECT count(*) FROM event WHERE case_id = %s", (case_id,)
+            ).fetchone()[0]
+        assert facts.diagnostic_hold is False, "a hold survived its refused notification"
+        assert facts.reason_event_id is None
+        assert events == 0, "the hold event survived its refused notification"
+    finally:
+        observer.close()
+
+
+def test_pls076_the_monitor_still_cannot_touch_delivery_or_existing_rows(
+    db: psycopg.Connection,
+) -> None:
+    """The privilege is narrowed by column as well as by row."""
+    for column in ("status", "attempts", "delivered_at", "telegram_message_id"):
+        assert db.execute(
+            "SELECT has_column_privilege('pls_monitor', 'outbox', %s, 'INSERT')", (column,)
+        ).fetchone() == (False,), f"the monitor must not set {column} on creation"
+    for privilege in ("UPDATE", "DELETE"):
+        assert db.execute(
+            "SELECT has_table_privilege('pls_monitor', 'outbox', %s)", (privilege,)
+        ).fetchone() == (False,), f"the monitor must hold no {privilege} on outbox"

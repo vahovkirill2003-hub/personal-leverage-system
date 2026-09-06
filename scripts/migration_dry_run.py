@@ -14,7 +14,7 @@ def main() -> None:
     config.output_buffer = output
     command.upgrade(config, "head", sql=True)
     sql = output.getvalue()
-    if "0006_hold_and_monitor" not in sql:
+    if "0007_monitor_hold_notification" not in sql:
         raise SystemExit("migration dry-run did not reach the TB-11 head")
 
 
