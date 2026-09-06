@@ -522,17 +522,31 @@ def test_i10_a_hold_does_not_move_time(db: psycopg.Connection) -> None:
     assert before == during == after, "the hold moved time"
     assert version_of(db, case_id) == 1, "the hold advanced the projection"
 
-    # Overdue timers are materialized as events marked `held` and processed
-    # after the exit in `due_at` order — not in the order they were noticed.
+    # Overdue timers accumulated during the hold are materialized as events
+    # marked `held`, in `due_at` order rather than in the order they were
+    # noticed. Two things are checked below, and a third deliberately is not.
     with db.cursor() as cursor:
         overdue = cursor.execute(
             "SELECT kind, due_at FROM timer WHERE case_id = %s AND due_at < now() ORDER BY due_at",
             (case_id,),
         ).fetchall()
-        for kind, _ in overdue:
+
+    # 1. The selection contract: the query a processor must use returns the
+    #    accumulated timers oldest-first, which is what `17` §5 requires of it.
+    assert [kind for kind, _ in overdue] == ["SYNTHETIC_EARLY", "SYNTHETIC_LATE"]
+
+    # 2. Materialization preserves that order in the ledger. The timestamps are
+    #    made distinct on purpose: UUIDv7 orders by millisecond, so two events
+    #    written inside the same millisecond are separated only by their random
+    #    tail. Relying on that would assert the tie-break rather than the
+    #    ordering, and it is what made an earlier version of this fail on a
+    #    faster runner. A real materializer produces them at distinct times.
+    with db.cursor() as cursor:
+        for offset, (kind, _) in enumerate(overdue):
             append_event(
                 cursor,
                 EventRecord(
+                    id=uuid7(timestamp_ms=1_800_000_000_000 + offset),
                     type="TIMER_FIRED",
                     actor_type="timer",
                     case_id=case_id,
@@ -547,6 +561,11 @@ def test_i10_a_hold_does_not_move_time(db: psycopg.Connection) -> None:
             (case_id,),
         ).fetchall()
     assert [p for (p,) in fired] == ["held:SYNTHETIC_EARLY", "held:SYNTHETIC_LATE"]
+
+    # 3. NOT checked here: that a running scheduler consumes them in this order
+    #    after the exit. TB-11 has no scheduler to observe — durable timers,
+    #    claims and the overdue scan belong to TB-29, and asserting it against a
+    #    loop written by this test would prove nothing about the system.
 
 
 # --- T18: monitor finds the divergence, recovery clears it ------------------
