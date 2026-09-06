@@ -271,8 +271,7 @@ def exit_diagnostic_hold(
             remaining = scan(cursor, case_id)
             if remaining:
                 raise DivergenceUnresolved(
-                    f"case {case_id} still diverges: "
-                    + "; ".join(d.detail for d in remaining)
+                    f"case {case_id} still diverges: " + "; ".join(d.detail for d in remaining)
                 )
 
             corrected_by = _compensating_event_of_this_episode(cursor, facts)

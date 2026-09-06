@@ -88,9 +88,7 @@ def check_projection_against_ledger(
     ]
 
 
-def check_revision_pointer(
-    cursor: psycopg.Cursor, case_id: UUID | None = None
-) -> list[Divergence]:
+def check_revision_pointer(cursor: psycopg.Cursor, case_id: UUID | None = None) -> list[Divergence]:
     """`current_revision_id` against the highest published revision (`14` §10.2)."""
     clause, params = _scope(case_id)
     cursor.execute(
@@ -119,9 +117,7 @@ def check_revision_pointer(
     ]
 
 
-def check_content_hashes(
-    cursor: psycopg.Cursor, case_id: UUID | None = None
-) -> list[Divergence]:
+def check_content_hashes(cursor: psycopg.Cursor, case_id: UUID | None = None) -> list[Divergence]:
     """Gate records against the revision hash they were taken on (`14` §10.2).
 
     Both rows carry `content_hash`; a gate record whose hash no longer matches
