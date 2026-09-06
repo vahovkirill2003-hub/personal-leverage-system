@@ -263,14 +263,12 @@ def test_diagnostic_hold_blocks_every_transition_without_exemption(
     """
     case_id = seed_case(db)
     with db.cursor() as cursor:
-        # Entering a hold is itself a versioned write (`17` §5); TB-11 owns that
-        # command, so the test reproduces the state it leaves behind.
+        # Entering a hold does NOT advance the projection: `diagnostic_hold`
+        # and `reason_event_id` are diagnostic metadata, so the write leaves
+        # `case_version` alone (`PLS-075`, `14 v0.4` §5 п. 15). The command
+        # itself is TB-11's; this reproduces the state it leaves behind.
         cursor.execute(
-            """
-            UPDATE case_record
-            SET diagnostic_hold = true, case_version = case_version + 1
-            WHERE id = %s
-            """,
+            "UPDATE case_record SET diagnostic_hold = true WHERE id = %s",
             (case_id,),
         )
     db.commit()
@@ -285,7 +283,7 @@ def test_diagnostic_hold_blocks_every_transition_without_exemption(
                 db,
                 command_for(
                     case_id,
-                    version=2,
+                    version=1,
                     to_state=target,
                     guards=(passing_guard(),),
                     notifications=(
@@ -303,7 +301,7 @@ def test_diagnostic_hold_blocks_every_transition_without_exemption(
     assert count(db, "SELECT count(*) FROM outbox WHERE case_id = %s", (case_id,)) == 0
     with db.cursor() as cursor:
         facts = load_case_facts(cursor, case_id, lock=False)
-    assert facts.case_version == 2
+    assert facts.case_version == 1
     assert facts.current_state == "EXECUTION"
     assert facts.current_status is None
     assert facts.terminal_locked_at is None

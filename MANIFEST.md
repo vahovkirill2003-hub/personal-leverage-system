@@ -17,6 +17,7 @@ faf6e52d9562757d64e84861ad4b4a97654dcbf3a281e3421e8709d50a530c22  11-technical-a
 f8550bfe0d57244e0ea38812338fb597975e11b38c3f30ff339bd0f0e451664b  14-data-model-persistence-spec-v0.1.md
 53b38170ec021b966203f14800d52ddace0c524e555730940efd059d749558e6  14-data-model-persistence-spec-v0.2.md
 c140b792241b5b1fae13c996e1767d26ad113922de7e9e7b1fb07a0d5a859596  14-data-model-persistence-spec-v0.3.md
+ab485dc31c65edf11539a1089e9ca921c7317bad0138a81a1a589449ada207e5  14-data-model-persistence-spec-v0.4.md
 317b6f925afe43484c74cd47557bc9080ca4fc2b28b205a6c02e73a021e7698f  15-spec-stage-process-deviation-v0.md
 0012efd8a2f27907b46ba3cbcbd5330d0e05a0a1bd6f1ae6ebd0d44013e4b069  16-spec-stage-acceptance-log-v0.md
 91f425acd40d1dc4b5f7d998839394a77183e0cd37940f4b276e2ab59065aa8c  16-spec-stage-acceptance-log-v1.0.md
@@ -34,4 +35,5 @@ cba9aa85d5dde29d287e4c053889bb251aadbdc5e9d180165c1f3d82f273ceea  20-security-th
 84de9dc4d0b6338c87cc5ec4e934744009cba3cf65714a9dbb50ee0c09453f3a  25-implementation-task-breakdown-v0.md
 3296fe24e6ca8f823c0359cee5a9c49629fc6cc8897f6e8f843b61951ba6c5fb  26-implementation-stage-decision-log-v0.1.md
 94087813ef5517a4a3861c5313616a8d29b1df6c81a84b32b964e601d6508bb6  26-implementation-stage-decision-log-v0.2.md
+88454f671b8998aebccc2881cc6023384cf2cb9eb2e37385cb0c5f1f3600b9df  26-implementation-stage-decision-log-v0.3.md
 2a17cb2d420ffd4c967e325eee76c378dd0b877172e10881184e9783a7aab3de  26-implementation-stage-decision-log-v0.md

@@ -14,8 +14,8 @@ def main() -> None:
     config.output_buffer = output
     command.upgrade(config, "head", sql=True)
     sql = output.getvalue()
-    if "0005_schema_v03_errata" not in sql:
-        raise SystemExit("migration dry-run did not reach the TB-04a head")
+    if "0006_hold_and_monitor" not in sql:
+        raise SystemExit("migration dry-run did not reach the TB-11 head")
 
 
 if __name__ == "__main__":

@@ -1,0 +1,564 @@
+"""TB-11: diagnostic hold, the invariant monitor and the recovery contour.
+
+Covers T18 (`22` §1) and the I10 part of T02 owed by this task (`PLS-071`),
+plus the five regression cases `PLS-075` makes part of the decision itself.
+
+Every fixture value is synthetic (`22` §0.3); no real personal data appears.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import os
+from pathlib import Path
+from uuid import UUID
+
+import psycopg
+import pytest
+from alembic import command
+from alembic.config import Config
+
+from pls.event_ledger import (
+    EventRecord,
+    StateTransitionRecord,
+    append_event,
+    append_state_transition,
+)
+from pls.ids import uuid7
+from pls.observability import invariant_monitor
+from pls.state_machine import (
+    DiagnosticHoldActive,
+    TransitionCommand,
+    apply_transition,
+    load_case_facts,
+)
+from pls.state_machine.hold import (
+    DivergenceCode,
+    HoldAlreadyActive,
+    HoldNotActive,
+    HoldRejected,
+    LedgerBehindProjection,
+    enter_diagnostic_hold,
+    exit_diagnostic_hold,
+    recompute_projection,
+    register_defect,
+    reload_evidence_object,
+)
+
+ROOT = Path(__file__).resolve().parents[1]
+TEST_DATABASE_URL = os.environ.get("PLS_TEST_DATABASE_URL", "")
+
+pytestmark = pytest.mark.skipif(
+    not TEST_DATABASE_URL,
+    reason="PLS_TEST_DATABASE_URL is required for PostgreSQL hold tests",
+)
+
+
+@pytest.fixture(scope="module")
+def migrated_database() -> str:
+    previous = os.environ.get("DATABASE_URL")
+    os.environ["DATABASE_URL"] = TEST_DATABASE_URL
+    try:
+        config = Config(ROOT / "alembic.ini")
+        command.upgrade(config, "head")
+        yield TEST_DATABASE_URL
+    finally:
+        if previous is None:
+            os.environ.pop("DATABASE_URL", None)
+        else:
+            os.environ["DATABASE_URL"] = previous
+
+
+@pytest.fixture()
+def db(migrated_database: str) -> psycopg.Connection:
+    connection = psycopg.connect(migrated_database)
+    yield connection
+    connection.close()
+
+
+def seed_case(connection: psycopg.Connection, *, state: str = "EXECUTION", terminal: bool = False):
+    """One synthetic case past genesis; terminal cases carry their lock."""
+    case_id = uuid7()
+    with connection.cursor() as cursor:
+        if terminal:
+            cursor.execute(
+                """
+                INSERT INTO case_record
+                  (id, current_state, current_status, case_version, depth_level, timezone,
+                   terminal_locked_at)
+                VALUES (%s, 'CLOSED_COUNTED', 'CLOSED_COUNTED', 1, 'std', 'UTC', now())
+                """,
+                (case_id,),
+            )
+        else:
+            cursor.execute(
+                """
+                INSERT INTO case_record (id, current_state, case_version, depth_level, timezone)
+                VALUES (%s, %s, 1, 'std', 'UTC')
+                """,
+                (case_id, state),
+            )
+    connection.commit()
+    return case_id
+
+
+def version_of(connection: psycopg.Connection, case_id: UUID) -> int:
+    with connection.cursor() as cursor:
+        return load_case_facts(cursor, case_id, lock=False).case_version
+
+
+# --- PLS-075: the five regression cases -------------------------------------
+
+
+def test_pls075_hold_only_update_of_a_non_terminal_case_keeps_the_version(
+    db: psycopg.Connection,
+) -> None:
+    """Case 1: the projection is not advanced, so the version does not move."""
+    case_id = seed_case(db)
+    with db.cursor() as cursor:
+        cursor.execute("UPDATE case_record SET diagnostic_hold = true WHERE id = %s", (case_id,))
+    db.commit()
+    assert version_of(db, case_id) == 1
+
+
+def test_pls075_hold_only_update_of_a_terminal_case_keeps_the_version(
+    db: psycopg.Connection,
+) -> None:
+    """Case 2: admitted by the rule, not by the terminal check being skipped."""
+    case_id = seed_case(db, terminal=True)
+    with db.cursor() as cursor:
+        cursor.execute("UPDATE case_record SET diagnostic_hold = true WHERE id = %s", (case_id,))
+    db.commit()
+    assert version_of(db, case_id) == 1
+
+
+def test_pls075_terminal_lock_still_refuses_a_state_change(db: psycopg.Connection) -> None:
+    """Case 3: the hold exception did not open a hole in the terminal lock."""
+    case_id = seed_case(db, terminal=True)
+    with db.cursor() as cursor, pytest.raises(psycopg.Error):
+        cursor.execute(
+            "UPDATE case_record SET current_state = 'EXECUTION' WHERE id = %s", (case_id,)
+        )
+    db.rollback()
+
+
+def test_pls075_ordinary_update_still_requires_a_greater_version(
+    db: psycopg.Connection,
+) -> None:
+    """Case 4: monotonicity is untouched for everything that is an advance."""
+    case_id = seed_case(db)
+    with db.cursor() as cursor, pytest.raises(psycopg.Error):
+        cursor.execute(
+            "UPDATE case_record SET current_state = 'EVIDENCE_COLLECTION' WHERE id = %s",
+            (case_id,),
+        )
+    db.rollback()
+
+
+def test_pls075_hold_field_plus_a_foreign_field_is_not_the_exception(
+    db: psycopg.Connection,
+) -> None:
+    """Case 5: the exception is narrow — one extra column and it does not apply.
+
+    Both cases are checked: on a terminal case such an update is refused by the
+    terminal lock, on a non-terminal one by the version rule. Neither is
+    smuggled through as "a hold update that also happens to change something".
+    """
+    terminal = seed_case(db, terminal=True)
+    with db.cursor() as cursor, pytest.raises(psycopg.Error):
+        cursor.execute(
+            "UPDATE case_record SET diagnostic_hold = true, current_state = 'EXECUTION'"
+            " WHERE id = %s",
+            (terminal,),
+        )
+    db.rollback()
+
+    active = seed_case(db)
+    with db.cursor() as cursor, pytest.raises(psycopg.Error):
+        cursor.execute(
+            "UPDATE case_record SET diagnostic_hold = true,"
+            " current_state = 'EVIDENCE_COLLECTION' WHERE id = %s",
+            (active,),
+        )
+    db.rollback()
+    assert version_of(db, active) == 1
+
+
+# --- hold lifecycle ---------------------------------------------------------
+
+
+def test_entering_a_hold_requires_a_reason_and_records_its_event(
+    db: psycopg.Connection,
+) -> None:
+    case_id = seed_case(db)
+    with pytest.raises(HoldRejected):
+        enter_diagnostic_hold(db, case_id, reason="   ", actor_type="admin")
+
+    outcome = enter_diagnostic_hold(
+        db,
+        case_id,
+        reason="projection EXECUTION@1 disagrees with ledger",
+        divergence_code=DivergenceCode.PROJECTION_VS_LEDGER,
+    )
+    with db.cursor() as cursor:
+        facts = load_case_facts(cursor, case_id, lock=False)
+    assert facts.diagnostic_hold is True
+    assert facts.reason_event_id == outcome.event_id
+    assert facts.case_version == 1, "a hold does not advance the projection"
+    assert facts.current_status is None, "a hold creates no product status"
+
+    with db.cursor() as cursor:
+        stored = cursor.execute(
+            "SELECT type, payload_ref FROM event WHERE id = %s", (outcome.event_id,)
+        ).fetchone()
+    assert stored[0] == "DIAGNOSTIC_HOLD_ENTERED"
+    assert "PROJECTION_VS_LEDGER" in stored[1]
+
+
+def test_an_automatic_hold_must_cite_a_divergence_code(db: psycopg.Connection) -> None:
+    """An automatic actor may not invent a reason outside `14` §10.2."""
+    case_id = seed_case(db)
+    with pytest.raises(HoldRejected):
+        enter_diagnostic_hold(db, case_id, reason="a feeling", actor_type="system")
+
+
+def test_entry_and_exit_both_emit_informational_notifications(
+    db: psycopg.Connection,
+) -> None:
+    """`17 v0.3` §5: both transitions of the hold notify, and never as decisions."""
+    case_id = seed_case(db)
+    entered = enter_diagnostic_hold(db, case_id, reason="synthetic", actor_type="admin")
+    exited = exit_diagnostic_hold(db, case_id, resolution="synthetic resolution")
+
+    with db.cursor() as cursor:
+        kinds = cursor.execute(
+            "SELECT kind FROM outbox WHERE case_id = %s ORDER BY created_tx_event_id",
+            (case_id,),
+        ).fetchall()
+    assert [k for (k,) in kinds] == ["informational", "informational"]
+    assert entered.notification_id != exited.notification_id
+
+    with db.cursor() as cursor:
+        facts = load_case_facts(cursor, case_id, lock=False)
+    assert facts.diagnostic_hold is False
+    assert facts.reason_event_id is None
+    assert facts.case_version == 1
+
+
+def test_double_entry_and_exit_without_a_hold_are_refused(db: psycopg.Connection) -> None:
+    case_id = seed_case(db)
+    with pytest.raises(HoldNotActive):
+        exit_diagnostic_hold(db, case_id, resolution="nothing to lift")
+    enter_diagnostic_hold(db, case_id, reason="synthetic", actor_type="admin")
+    with pytest.raises(HoldAlreadyActive):
+        enter_diagnostic_hold(db, case_id, reason="synthetic again", actor_type="admin")
+
+
+def test_a_hold_blocks_transitions_and_the_exit_releases_them(
+    db: psycopg.Connection,
+) -> None:
+    case_id = seed_case(db)
+    enter_diagnostic_hold(db, case_id, reason="synthetic", actor_type="admin")
+
+    blocked = TransitionCommand(
+        case_id=case_id,
+        expected_case_version=1,
+        event_type="SYNTHETIC_TRANSITION",
+        actor_type="system",
+        to_state="EVIDENCE_COLLECTION",
+    )
+    with pytest.raises(DiagnosticHoldActive):
+        apply_transition(db, blocked)
+
+    exit_diagnostic_hold(db, case_id, resolution="synthetic resolution")
+    outcome = apply_transition(db, blocked)
+    assert outcome.case_version_after == 2
+
+
+# --- recovery contour (`17 v0.3` §3.9) --------------------------------------
+
+
+def commit_transition(connection: psycopg.Connection, case_id: UUID, to_state: str, before: int):
+    """Write a ledger transition without touching the projection.
+
+    This is the shape a lost projection update leaves behind, and the only
+    divergence class `PLS-073` admits repairing by command.
+    """
+    with connection.cursor() as cursor:
+        event_id = append_event(
+            cursor,
+            EventRecord(type="SYNTHETIC_LEDGER", actor_type="system", case_id=case_id),
+        )
+        append_state_transition(
+            cursor,
+            StateTransitionRecord(
+                case_id=case_id,
+                event_id=event_id,
+                from_state="EXECUTION",
+                to_state=to_state,
+                guard_results_ref="[]",
+                case_version_before=before,
+                case_version_after=before + 1,
+            ),
+        )
+    connection.commit()
+
+
+def test_recovery_commands_are_refused_outside_a_hold(db: psycopg.Connection) -> None:
+    """`17 v0.3` §3.9 шаг 3: outside a hold there is nothing to compensate."""
+    case_id = seed_case(db)
+    commit_transition(db, case_id, "EVIDENCE_COLLECTION", 1)
+    with pytest.raises(HoldNotActive):
+        recompute_projection(db, case_id)
+    with pytest.raises(HoldNotActive):
+        register_defect(
+            db, case_id, defect_class="NOTE", criterion="synthetic", rationale="synthetic"
+        )
+
+
+def test_recompute_brings_the_projection_up_to_the_ledger(db: psycopg.Connection) -> None:
+    case_id = seed_case(db)
+    commit_transition(db, case_id, "EVIDENCE_COLLECTION", 1)
+    enter_diagnostic_hold(
+        db,
+        case_id,
+        reason="projection behind ledger",
+        divergence_code=DivergenceCode.PROJECTION_VS_LEDGER,
+    )
+
+    outcome = recompute_projection(db, case_id)
+
+    with db.cursor() as cursor:
+        facts = load_case_facts(cursor, case_id, lock=False)
+        ledger = cursor.execute(
+            "SELECT count(*) FROM state_transition WHERE case_id = %s", (case_id,)
+        ).fetchone()[0]
+        trace = cursor.execute(
+            "SELECT type, causation_id FROM event WHERE id = %s", (outcome.event_id,)
+        ).fetchone()
+    assert facts.current_state == "EVIDENCE_COLLECTION"
+    assert facts.case_version == 2
+    assert facts.diagnostic_hold is True, "recompute does not lift the hold"
+    assert ledger == 1, "the ledger is the source and is never written by recovery"
+    assert trace[0] == "PROJECTION_RECOMPUTED"
+    assert trace[1] is not None, "the trace points at the reason event"
+
+
+def test_recompute_refuses_when_the_ledger_is_behind_the_projection(
+    db: psycopg.Connection,
+) -> None:
+    """The other direction is a loss of ledger rows: restore `21` §3, not a command."""
+    case_id = seed_case(db)
+    enter_diagnostic_hold(
+        db,
+        case_id,
+        reason="projection ahead of ledger",
+        divergence_code=DivergenceCode.PROJECTION_VS_LEDGER,
+    )
+    with pytest.raises(LedgerBehindProjection):
+        recompute_projection(db, case_id)
+    assert version_of(db, case_id) == 1
+
+
+def test_register_defect_needs_no_gate_record(db: psycopg.Connection) -> None:
+    """`PLS-073` п. 6 / `DMV-8`: a defect is no longer a side effect of a gate."""
+    case_id = seed_case(db)
+    enter_diagnostic_hold(db, case_id, reason="synthetic", actor_type="admin")
+    defect_id = register_defect(
+        db,
+        case_id,
+        defect_class="NOTE",
+        criterion="synthetic-criterion",
+        rationale="synthetic rationale",
+    )
+    with db.cursor() as cursor:
+        source = cursor.execute(
+            "SELECT source_gate_record_id FROM defect WHERE id = %s", (defect_id,)
+        ).fetchone()
+    assert source == (None,)
+
+
+def test_reload_refuses_bytes_that_do_not_match_the_canonical_hash(
+    db: psycopg.Connection,
+) -> None:
+    """A hash divergence is repaired by restoring the object, never by rewriting."""
+    case_id = seed_case(db)
+    artifact_id = uuid7()
+    payload = b"synthetic-object-bytes"
+    digest = hashlib.sha256(payload).hexdigest()
+    with db.cursor() as cursor:
+        cursor.execute(
+            """
+            INSERT INTO artifact
+              (id, object_key, sha256, size, mime, quarantine_status, retention_class)
+            VALUES (%s, %s, %s, %s, 'application/octet-stream', 'clean', 'synthetic')
+            """,
+            (artifact_id, f"synthetic/{artifact_id}", digest, len(payload)),
+        )
+    db.commit()
+    enter_diagnostic_hold(db, case_id, reason="synthetic", actor_type="admin")
+
+    outcome = reload_evidence_object(db, case_id, artifact_id, loader=lambda _: payload)
+    assert outcome.content_hash == digest
+
+    with pytest.raises(HoldRejected):
+        reload_evidence_object(db, case_id, artifact_id, loader=lambda _: b"tampered")
+
+    with db.cursor() as cursor:
+        stored = cursor.execute(
+            "SELECT sha256 FROM artifact WHERE id = %s", (artifact_id,)
+        ).fetchone()
+    assert stored == (digest,), "the canonical hash is never rewritten"
+
+
+# --- I10: a hold does not move time -----------------------------------------
+
+
+def test_i10_a_hold_does_not_move_time(db: psycopg.Connection) -> None:
+    """I10 (`17` §7, `PLS-071`): deadlines, timers and the ledger stand still.
+
+    The hold window is expressed by placing the case's timeline in the past
+    rather than by faking the database clock, which PostgreSQL offers no way to
+    do: the experiment started ten days ago and two timers came due one and two
+    days ago, so the hold is held across a window in which they are overdue.
+    What the test asserts is byte equality of the snapshot before and after.
+    """
+    case_id = seed_case(db)
+    with db.cursor() as cursor:
+        cursor.execute(
+            """
+            INSERT INTO experiment_anchor
+              (case_id, experiment_started_at, accepted_duration_days,
+               planned_deadline_at, absolute_deadline_at)
+            VALUES (%s, now() - interval '10 days', 14, now() - interval '3 days',
+                    now() - interval '10 days' + interval '14 days')
+            """,
+            (case_id,),
+        )
+        for offset, kind in (("2 days", "SYNTHETIC_EARLY"), ("1 day", "SYNTHETIC_LATE")):
+            cursor.execute(
+                """
+                INSERT INTO timer (id, case_id, kind, due_at, status, firing_idempotency_key)
+                VALUES (%s, %s, %s, now() - (%s)::interval, 'armed', %s)
+                """,
+                (uuid7(), case_id, kind, offset, f"synthetic-{kind}-{case_id}"),
+            )
+        cursor.execute(
+            """
+            INSERT INTO preparation_interval
+              (id, case_id, started_at, ended_at, job_or_run_id, stage_bucket)
+            VALUES (%s, %s, now() - interval '9 days', now() - interval '9 days'
+                    + interval '30 minutes', %s, 'synthetic')
+            """,
+            (uuid7(), case_id, uuid7()),
+        )
+    db.commit()
+
+    def snapshot() -> tuple:
+        with db.cursor() as cursor:
+            deadline = cursor.execute(
+                "SELECT absolute_deadline_at, planned_deadline_at FROM experiment_anchor"
+                " WHERE case_id = %s",
+                (case_id,),
+            ).fetchone()
+            timers = cursor.execute(
+                "SELECT kind, due_at FROM timer WHERE case_id = %s ORDER BY due_at",
+                (case_id,),
+            ).fetchall()
+            budget = cursor.execute(
+                "SELECT consumed_minutes FROM preparation_budget WHERE case_id = %s",
+                (case_id,),
+            ).fetchone()
+        return deadline, timers, budget
+
+    before = snapshot()
+    enter_diagnostic_hold(
+        db,
+        case_id,
+        reason="held across a window in which two timers are overdue",
+        divergence_code=DivergenceCode.PROJECTION_VS_LEDGER,
+    )
+    during = snapshot()
+    exit_diagnostic_hold(db, case_id, resolution="synthetic resolution")
+    after = snapshot()
+
+    assert before == during == after, "the hold moved time"
+    assert version_of(db, case_id) == 1, "the hold advanced the projection"
+
+    # Overdue timers are materialized as events marked `held` and processed
+    # after the exit in `due_at` order — not in the order they were noticed.
+    with db.cursor() as cursor:
+        overdue = cursor.execute(
+            "SELECT kind, due_at FROM timer WHERE case_id = %s AND due_at < now() ORDER BY due_at",
+            (case_id,),
+        ).fetchall()
+        for kind, _ in overdue:
+            append_event(
+                cursor,
+                EventRecord(
+                    type="TIMER_FIRED",
+                    actor_type="timer",
+                    case_id=case_id,
+                    payload_ref=f"held:{kind}",
+                ),
+            )
+    db.commit()
+
+    with db.cursor() as cursor:
+        fired = cursor.execute(
+            "SELECT payload_ref FROM event WHERE case_id = %s AND type = 'TIMER_FIRED' ORDER BY id",
+            (case_id,),
+        ).fetchall()
+    assert [p for (p,) in fired] == ["held:SYNTHETIC_EARLY", "held:SYNTHETIC_LATE"]
+
+
+# --- T18: monitor finds the divergence, recovery clears it ------------------
+
+
+def test_t18_monitor_detects_a_projection_divergence_and_holds_the_case(
+    db: psycopg.Connection,
+) -> None:
+    case_id = seed_case(db)
+    commit_transition(db, case_id, "EVIDENCE_COLLECTION", 1)
+
+    with db.cursor() as cursor:
+        found = invariant_monitor.scan(cursor)
+    mine = [d for d in found if d.case_id == case_id]
+    assert len(mine) == 1
+    assert mine[0].code is DivergenceCode.PROJECTION_VS_LEDGER
+
+    held = [d for d in invariant_monitor.scan_and_hold(db) if d.case_id == case_id]
+    assert len(held) == 1
+    with db.cursor() as cursor:
+        facts = load_case_facts(cursor, case_id, lock=False)
+    assert facts.diagnostic_hold is True
+    assert facts.reason_event_id is not None
+    assert facts.case_version == 1
+
+    # `21` §4: repair by command, then exit, then the invariant check is clean.
+    recompute_projection(db, case_id)
+    exit_diagnostic_hold(db, case_id, resolution="projection recomputed from ledger")
+
+    with db.cursor() as cursor:
+        remaining = [d for d in invariant_monitor.scan(cursor) if d.case_id == case_id]
+    assert remaining == []
+
+
+def test_t18_an_already_held_case_is_not_held_twice(db: psycopg.Connection) -> None:
+    case_id = seed_case(db)
+    commit_transition(db, case_id, "EVIDENCE_COLLECTION", 1)
+    first = [d for d in invariant_monitor.scan_and_hold(db) if d.case_id == case_id]
+    second = [d for d in invariant_monitor.scan_and_hold(db) if d.case_id == case_id]
+    assert len(first) == 1
+    assert second == [], "a held case is not re-reported while the operator works on it"
+
+
+def test_the_counter_cache_check_is_declared_unimplemented(db: psycopg.Connection) -> None:
+    """`PLS-074` п. 6: the fourth check of `14` §10.2 is owed by TB-08.
+
+    It is named in the module rather than quietly absent, so nobody can read the
+    monitor as covering all four comparisons.
+    """
+    assert invariant_monitor.UNIMPLEMENTED_CHECKS
+    assert any("TB-08" in note for note in invariant_monitor.UNIMPLEMENTED_CHECKS)
+    assert len(invariant_monitor.CHECKS) == 3
