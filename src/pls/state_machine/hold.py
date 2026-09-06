@@ -15,8 +15,8 @@ materialize-without-transition mode). Everything else is refused by
 
 from __future__ import annotations
 
-import enum
 import hashlib
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Protocol
 from uuid import UUID
@@ -25,27 +25,21 @@ import psycopg
 
 from pls.event_ledger import EventRecord, append_event
 from pls.ids import uuid7
+from pls.observability.integrity_checks import DivergenceCode, scan
 from pls.state_machine import (
     STATUS_STATES,
     TERMINAL_STATES,
     CaseFacts,
     OutboxIntent,
     TransitionRejected,
+    VersionConflict,
     load_case_facts,
 )
 
-
-class DivergenceCode(enum.StrEnum):
-    """The closed set of divergences an automatic hold may cite (`14` §10.2).
-
-    An automatic actor may not invent a reason: the recovery job compares
-    exactly these things, so anything else arriving from an automatic path is a
-    defect of the caller rather than a novel finding.
-    """
-
-    PROJECTION_VS_LEDGER = "PROJECTION_VS_LEDGER"
-    REVISION_POINTER = "REVISION_POINTER"
-    CONTENT_HASH = "CONTENT_HASH"
+#: A precondition evaluated inside the hold transaction, after the row lock.
+#: It returns True when the command should proceed. The monitor uses it to
+#: re-verify the divergence it found in an earlier, unlocked read.
+Precondition = Callable[[psycopg.Cursor, CaseFacts], bool]
 
 
 class HoldRejected(TransitionRejected):
@@ -58,6 +52,33 @@ class HoldAlreadyActive(HoldRejected):
 
 class HoldNotActive(HoldRejected):
     """A command that only exists inside a hold was issued outside one."""
+
+
+class DivergenceResolved(HoldRejected):
+    """The divergence was gone by the time the hold transaction took the lock.
+
+    Between an unlocked scan and the write, another writer may legitimately
+    bring the case back into agreement. Holding it then would block a healthy
+    case on a stale reading, so the command is refused instead.
+    """
+
+
+class DivergenceUnresolved(HoldRejected):
+    """`ExitDiagnosticHold` refused: the case still diverges.
+
+    `17 v0.3` §5 admits the exit only after the divergence has been removed by
+    compensating commands. Lifting the hold while it stands would unblock a case
+    whose projection is known to be wrong, for the whole window until the next
+    scan.
+    """
+
+
+class NothingCompensated(HoldRejected):
+    """`ExitDiagnosticHold` refused: this hold episode ran no recovery command.
+
+    §5 requires the trace to name what was corrected and by which event. A hold
+    lifted without a single compensating command has nothing to name.
+    """
 
 
 class LedgerBehindProjection(HoldRejected):
@@ -122,6 +143,7 @@ def enter_diagnostic_hold(
     actor_type: str = "system",
     actor_id: str | None = None,
     divergence_code: DivergenceCode | None = None,
+    precondition: Precondition | None = None,
 ) -> HoldOutcome:
     """Put a case under diagnostic hold (`17 v0.3` §5, command `EnterDiagnosticHold`).
 
@@ -133,6 +155,11 @@ def enter_diagnostic_hold(
     An automatic entry must additionally name a `divergence_code` from the
     closed set of `14` §10.2. A human admin may enter a hold for a reason the
     monitor cannot compute, and passes none.
+
+    `precondition` is evaluated after the row lock is taken, inside the same
+    transaction that writes the hold. An automatic caller reads its divergence
+    without a lock and must re-establish it here: otherwise a writer committing
+    in between leaves the case healthy and held, blocked on a stale reading.
     """
     if not reason.strip():
         raise HoldRejected("reason must not be empty")
@@ -144,6 +171,11 @@ def enter_diagnostic_hold(
             facts = load_case_facts(cursor, case_id)
             if facts.diagnostic_hold:
                 raise HoldAlreadyActive(f"case {case_id} is already under diagnostic hold")
+
+            if precondition is not None and not precondition(cursor, facts):
+                raise DivergenceResolved(
+                    f"case {case_id} no longer diverges; the hold is not placed"
+                )
 
             payload = reason if divergence_code is None else f"{divergence_code}: {reason}"
             event_id = append_event(
@@ -169,6 +201,37 @@ def enter_diagnostic_hold(
     return HoldOutcome(case_id, event_id, facts.case_version, intent.logical_notification_id)
 
 
+RECOVERY_EVENT_TYPES = (
+    "PROJECTION_RECOMPUTED",
+    "EVIDENCE_OBJECT_RELOADED",
+    "DEFECT_REGISTERED",
+)
+
+
+def _compensating_event_of_this_episode(cursor: psycopg.Cursor, facts: CaseFacts) -> UUID | None:
+    """Find a recovery command executed within the current hold episode.
+
+    Episode membership is not a matter of time but of causation: every recovery
+    command carries `causation_id = reason_event_id` of the hold it ran under
+    (§3.9 шаг 6), so an event from a previous, already-lifted hold cannot be
+    mistaken for this one's.
+    """
+    cursor.execute(
+        """
+        SELECT id
+        FROM event
+        WHERE case_id = %s
+          AND causation_id = %s
+          AND type = ANY(%s)
+        ORDER BY id DESC
+        LIMIT 1
+        """,
+        (facts.case_id, facts.reason_event_id, list(RECOVERY_EVENT_TYPES)),
+    )
+    row = cursor.fetchone()
+    return None if row is None else row[0]
+
+
 def exit_diagnostic_hold(
     connection: psycopg.Connection,
     case_id: UUID,
@@ -179,10 +242,22 @@ def exit_diagnostic_hold(
 ) -> HoldOutcome:
     """Lift a hold (`17 v0.3` §5, command `ExitDiagnosticHold`).
 
-    `resolution` records what was corrected and by which event, as the trace
-    requirement of §5 demands. The command does not verify that the divergence
-    is gone: that judgement belongs to the operator following `21` §4, and a
-    machine claiming to have verified it would be asserting more than it knows.
+    §5 admits the exit only "после устранения расхождения compensating-командами
+    §1.2 … в trace — что исправлено и каким событием". Both halves are enforced
+    here, inside the transaction that lifts the hold:
+
+    1. every machine-checkable invariant of `14` §10.2 is re-run for this case
+       and must come back clean. This is not the machine over-claiming: those
+       comparisons *are* the definition of divergence, and re-running them is
+       recomputing the predicate that created the hold. An operator's own
+       reason, cited by an admin hold outside that closed set, cannot be
+       re-computed — but the machine checks still can, and are;
+    2. at least one recovery command must have run in this episode, and its
+       event id is recorded on the exit event, so the trace names what was
+       corrected and by which event rather than describing it in prose.
+
+    Without both gates the exit would unblock a case whose projection is still
+    wrong, for the entire window until the next scan.
     """
     if not resolution.strip():
         raise HoldRejected("resolution must not be empty")
@@ -193,6 +268,20 @@ def exit_diagnostic_hold(
             if not facts.diagnostic_hold:
                 raise HoldNotActive(f"case {case_id} is not under diagnostic hold")
 
+            remaining = scan(cursor, case_id)
+            if remaining:
+                raise DivergenceUnresolved(
+                    f"case {case_id} still diverges: "
+                    + "; ".join(d.detail for d in remaining)
+                )
+
+            corrected_by = _compensating_event_of_this_episode(cursor, facts)
+            if corrected_by is None:
+                raise NothingCompensated(
+                    f"no recovery command ran in this hold of case {case_id}; "
+                    "§5 requires the trace to name what was corrected and by which event"
+                )
+
             event_id = append_event(
                 cursor,
                 EventRecord(
@@ -200,8 +289,8 @@ def exit_diagnostic_hold(
                     actor_type=actor_type,
                     case_id=case_id,
                     actor_id=actor_id,
-                    causation_id=facts.reason_event_id,
-                    payload_ref=resolution,
+                    causation_id=corrected_by,
+                    payload_ref=f"corrected_by={corrected_by}; {resolution}",
                 ),
             )
             cursor.execute(
@@ -215,14 +304,26 @@ def exit_diagnostic_hold(
     return HoldOutcome(case_id, event_id, facts.case_version, intent.logical_notification_id)
 
 
-def _require_active_hold(cursor: psycopg.Cursor, case_id: UUID) -> CaseFacts:
-    """Recovery commands exist only inside a hold (`17 v0.3` §3.9, шаг 3).
+def _load_for_recovery(
+    cursor: psycopg.Cursor, case_id: UUID, expected_case_version: int
+) -> CaseFacts:
+    """Steps 1-3 of the recovery commit protocol (`17 v0.3` §3.9).
 
-    This is the inverse of step 3 of the transition protocol: there, a hold
-    refuses the command; here, its absence does. Outside a hold there is nothing
-    to compensate, and a recovery command must not become an ordinary write path.
+    Step 2 checks `expected_case_version` **against the projection**, not
+    against the ledger: the operator submits the command from what the
+    diagnostic view showed them, and a command formed on a stale reading must be
+    refused rather than reinterpreted. The row lock serialises execution but
+    says nothing about what the operator saw, so it is not a substitute for the
+    check.
+
+    Step 3 is the inverse of step 3 of the transition protocol: there, an active
+    hold refuses the command; here, its absence does. Outside a hold there is
+    nothing to compensate, and a recovery command must not become an ordinary
+    write path.
     """
     facts = load_case_facts(cursor, case_id)
+    if facts.case_version != expected_case_version:
+        raise VersionConflict(expected_case_version, facts)
     if not facts.diagnostic_hold:
         raise HoldNotActive(
             f"case {case_id} is not under diagnostic hold; recovery commands do not apply"
@@ -234,6 +335,7 @@ def recompute_projection(
     connection: psycopg.Connection,
     case_id: UUID,
     *,
+    expected_case_version: int,
     actor_type: str = "admin",
     actor_id: str | None = None,
 ) -> HoldOutcome:
@@ -249,7 +351,7 @@ def recompute_projection(
     """
     with connection.transaction():
         with connection.cursor() as cursor:
-            facts = _require_active_hold(cursor, case_id)
+            facts = _load_for_recovery(cursor, case_id, expected_case_version)
 
             cursor.execute(
                 """
@@ -323,6 +425,7 @@ def register_defect(
     connection: psycopg.Connection,
     case_id: UUID,
     *,
+    expected_case_version: int,
     defect_class: str,
     criterion: str,
     rationale: str,
@@ -338,7 +441,7 @@ def register_defect(
     """
     with connection.transaction():
         with connection.cursor() as cursor:
-            facts = _require_active_hold(cursor, case_id)
+            facts = _load_for_recovery(cursor, case_id, expected_case_version)
             defect_id = uuid7()
             event_id = append_event(
                 cursor,
@@ -387,6 +490,7 @@ def reload_evidence_object(
     case_id: UUID,
     artifact_id: UUID,
     *,
+    expected_case_version: int,
     loader: ObjectLoader,
     actor_type: str = "admin",
     actor_id: str | None = None,
@@ -401,7 +505,7 @@ def reload_evidence_object(
     """
     with connection.transaction():
         with connection.cursor() as cursor:
-            facts = _require_active_hold(cursor, case_id)
+            facts = _load_for_recovery(cursor, case_id, expected_case_version)
             cursor.execute(
                 "SELECT object_key, sha256 FROM artifact WHERE id = %s",
                 (artifact_id,),
@@ -433,13 +537,18 @@ def reload_evidence_object(
 
 
 __all__ = [
+    "RECOVERY_EVENT_TYPES",
     "DivergenceCode",
+    "DivergenceResolved",
+    "DivergenceUnresolved",
     "HoldAlreadyActive",
     "HoldNotActive",
     "HoldOutcome",
     "HoldRejected",
     "LedgerBehindProjection",
+    "NothingCompensated",
     "ObjectLoader",
+    "Precondition",
     "ReloadOutcome",
     "enter_diagnostic_hold",
     "exit_diagnostic_hold",
