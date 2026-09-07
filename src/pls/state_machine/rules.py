@@ -5,29 +5,49 @@ deterministic parse of `03`, not a second normative source. It adds no rule,
 removes none, and reformulates none; where the catalogue and `03` disagree, the
 catalogue is the defect.
 
-The parse covers 78 rules over six tables:
+The parse covers 78 rows over six tables, of which 77 are executable:
 
     §7  основной контур                      27   R01–R27
-    §8  действия, возвраты и повторные гейты  21   R28–R48
+    §8  действия, возвраты и повторные гейты  20   R28–R48, минус R32
     §9  ожидания, таймауты и актуальность     16   R49–R64
     §10.1 подготовка                           6   R65–R70
     §10.2 нагрузка и расходы                   4   R71–R74
     §10.3 необратимый предел                   2   R75–R76
     §16.1 поздний внешний ответ                2   R77–R78
 
+R32 (§8 строка 5) is a duplicate of §7 строк 3, 5 и 7 — same states, same
+trigger, same `G27`, same disposition — and is withdrawn from the active
+catalogue by Кирилл's decision of 7 September 2026 rather than given an
+invented precedence. Its identifier is kept and never reused; the row itself is
+removed in the product candidate `03 v2.2`. Active administrative dispositions:
+6.
+
 The 12 rows of `03` §11 are deliberately absent: they are negative statements,
 each closed by a T20 test, and a "rule" that exists only to be refused would
 give the resolver something to return.
 
-**Source states are concrete.** `03` writes some rows against a described set
-("любое нетерминальное состояние после входа в `EXPERIMENT_PLANNING`"). Those
-descriptions are expanded here into explicit state sets, and where a described
-set overlaps a row that names a state outright, the named row wins: the general
-row's set excludes the states another row covers for the same trigger. Without
-that rule the parse would make `03` contradict itself — §7 sends `EXECUTION` +
-`STOP_TRIGGERED` to `EVIDENCE_COLLECTION` and §8 sends "любое нетерминальное
-состояние" there as well — and a resolver that had to choose between two rules
-for one input would not be deterministic.
+**Source states are concrete, and overlaps are resolved one at a time.** `03`
+writes some rows against a described set ("любое нетерминальное состояние после
+входа в `EXPERIMENT_PLANNING`"), which is expanded here into an explicit state
+set. Where such a set meets a row naming a state outright, there is **no general
+rule that the named row wins**: the outcomes differ from case to case, and a
+blanket precedence would silently drop guards. Each overlap is decided on its
+own and recorded on the rule:
+
+* `EXECUTION` + `STOP_TRIGGERED` — before the first action R33 applies, because
+  only it demands `G22_STOP_JUSTIFIED` and the record that no
+  `G24_COUNTABLE_EXTERNAL_ACTION` happened; after the first action R19 applies.
+  Decided by Кирилл on 7 September 2026.
+* `EVIDENCE_COLLECTION` + `STOP_TRIGGERED` — R23, which carries the same stop
+  guard plus `G15_EVIDENCE_READY`. Same decision.
+* `PAUSED_USER` + `MATERIAL_CHANGE_DETECTED` — R53 (§9 строка 5) rather than the
+  general §8 строка 12. Both lead to `REVALIDATION_REQUIRED`, so no guard is
+  lost; the pause row is kept because its required records name the freshness
+  check that found the change. **Open: awaiting Кирилл's confirmation.**
+* `PAUSED_USER` + `RELEVANCE_LOST` after Planning — R55 (§9 строка 7, single
+  target `EXPERIMENT_CLOSURE`) rather than the multi-target §9 строка 16. Here
+  the outcomes do differ, so this one is not settled by symmetry with the case
+  above. **Open: awaiting Кирилл's confirmation.**
 
 **Everything not written in `03` stays out of the catalogue.** A rule carries
 the `03` text of its "Обязательные записи" and "Требуется подтверждение
@@ -42,13 +62,34 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 
 from pls.state_machine import ACTIVE_STATES, PAUSED_STATES, STATES
-
-#: `USER_ACCEPTANCE` carries a mode (`03 v2.1` §2); other states carry none.
-USER_ACCEPTANCE_MODES = frozenset({"INITIAL", "REVALIDATED", "RESUMPTION_ONLY"})
-
-#: The three states before Experiment Planning, where an entry may still be
-#: closed administratively (`03 v2.1` §7, §8, §9; `PLS-063`).
-PRE_PLANNING_STATES = frozenset({"INTAKE", "CLARIFICATION", "FACT_UNKNOWN_MAPPING"})
+from pls.state_machine.context import (
+    AFTER_FIRST_ACTION,
+    AFTER_FIRST_START,
+    AFTER_PLANNING,
+    AFTER_PLANNING_BEFORE_FIRST_ACTION,
+    ALWAYS,
+    BEFORE_FIRST_ACTION,
+    BEFORE_FIRST_START,
+    BEFORE_FIRST_USER_ACCEPTANCE,
+    BEFORE_PLANNING,
+    COUNTED,
+    DEFERRED_DECISION,
+    EXPENSE_INVOLVED,
+    MODE_REVALIDATED,
+    NOT_COUNTED,
+    OPERATIONAL_WAIT,
+    PRE_PLANNING_STATES,
+    PREPARATION_ACTIVE,
+    PREPARATION_SUSPENDED,
+    RETURN_BEFORE_PLANNING,
+    SUSPENDED_AFTER_PLANNING,
+    SUSPENDED_BEFORE_PLANNING,
+    USER_ACCEPTANCE_MODES,
+    WORKLOAD_SUSPENDED,
+    Qualifier,
+    ResolutionContext,
+)
+from pls.state_machine.guard_expr import NO_GUARDS, GuardExpr, all_of, any_of, when
 
 #: Preparation runs from `INTAKE` to the first `USER_ACCEPTANCE` (`03` §10.1).
 PREPARATION_STATES = frozenset(
@@ -83,115 +124,6 @@ class OutcomeKind(StrEnum):
     ADMINISTRATIVE_DISPOSITION = "ADMINISTRATIVE_DISPOSITION"
     TERMINAL_ANNOTATION = "TERMINAL_ANNOTATION"
     LINKED_CASE_CREATION = "LINKED_CASE_CREATION"
-
-
-@dataclass(frozen=True)
-class ResolutionContext:
-    """The authoritative facts a resolver may read (`03 v2.1` §9.1).
-
-    Every field is read from committed case records. Nothing here comes from the
-    caller, from message text, or from a model result: `03` §9.1 п. 4 refuses a
-    caller-supplied target outright, and a discriminator taken from the caller
-    would be the same defect wearing another name.
-
-    Defaults describe a fresh case that has not entered Experiment Planning, so
-    a resolver call that forgets a field fails closed rather than opening a
-    later-stage route.
-    """
-
-    planning_entered: bool = False
-    experiment_started: bool = False
-    countable_external_action: bool = False
-    preparation_suspended: bool = False
-    workload_suspended: bool = False
-    deferred_decision_pending: bool = False
-    counted: bool = False
-    unrecorded_available_data: bool = False
-    user_acceptance_mode: str | None = None
-    return_state: str | None = None
-    routed_target: str | None = None
-
-    def __post_init__(self) -> None:
-        if self.user_acceptance_mode is not None:
-            if self.user_acceptance_mode not in USER_ACCEPTANCE_MODES:
-                raise ValueError(f"unknown user acceptance mode: {self.user_acceptance_mode}")
-        for name in ("return_state", "routed_target"):
-            value = getattr(self, name)
-            if value is not None and value not in STATES:
-                raise ValueError(f"{name} is not a state of `03`: {value}")
-
-
-@dataclass(frozen=True)
-class Qualifier:
-    """A named predicate over authoritative context, quoting its `03` phrase.
-
-    Rules whose `03` row is qualified in prose ("до первого внешнего действия",
-    "приостановленное подготовительное состояние") carry that qualification here
-    instead of losing it in a comment. The name is written into the transition's
-    guard record, so the reason a rule applied stays readable afterwards.
-    """
-
-    name: str
-    phrase: str
-    predicate: Callable[[ResolutionContext], bool]
-
-    def __call__(self, context: ResolutionContext) -> bool:
-        return self.predicate(context)
-
-
-ALWAYS = Qualifier("ALWAYS", "", lambda _: True)
-BEFORE_PLANNING = Qualifier("BEFORE_PLANNING", "до Planning", lambda c: not c.planning_entered)
-AFTER_PLANNING = Qualifier(
-    "AFTER_PLANNING", "после входа в EXPERIMENT_PLANNING", lambda c: c.planning_entered
-)
-BEFORE_FIRST_ACTION = Qualifier(
-    "BEFORE_FIRST_ACTION",
-    "до первого действия",
-    lambda c: not c.countable_external_action,
-)
-BEFORE_FIRST_START = Qualifier(
-    "BEFORE_FIRST_START", "до первого запуска", lambda c: not c.experiment_started
-)
-AFTER_FIRST_START = Qualifier(
-    "AFTER_FIRST_START",
-    "`experiment_started_at` уже существует",
-    lambda c: c.experiment_started,
-)
-PREPARATION_SUSPENDED = Qualifier(
-    "PREPARATION_SUSPENDED",
-    "приостановленное подготовительное состояние",
-    lambda c: c.preparation_suspended,
-)
-SUSPENDED_BEFORE_PLANNING = Qualifier(
-    "SUSPENDED_BEFORE_PLANNING",
-    "приостановленное состояние до входа в `EXPERIMENT_PLANNING`",
-    lambda c: c.preparation_suspended and not c.planning_entered,
-)
-SUSPENDED_AFTER_PLANNING = Qualifier(
-    "SUSPENDED_AFTER_PLANNING",
-    "приостановленное состояние после входа в `EXPERIMENT_PLANNING`",
-    lambda c: c.preparation_suspended and c.planning_entered,
-)
-WORKLOAD_SUSPENDED = Qualifier(
-    "WORKLOAD_SUSPENDED", "с приостановленной нагрузкой", lambda c: c.workload_suspended
-)
-DEFERRED_DECISION = Qualifier(
-    "DEFERRED_DECISION",
-    "в отложенном Decision Update",
-    lambda c: c.deferred_decision_pending,
-)
-OPERATIONAL_WAIT = Qualifier(
-    "OPERATIONAL_WAIT",
-    "в операционном ожидании",
-    lambda c: not c.deferred_decision_pending,
-)
-COUNTED = Qualifier("COUNTED", "`G18_COUNTED`", lambda c: c.counted)
-NOT_COUNTED = Qualifier("NOT_COUNTED", "`G18_COUNTED` не выполнен", lambda c: not c.counted)
-RETURN_BEFORE_PLANNING = Qualifier(
-    "RETURN_BEFORE_PLANNING",
-    "возврат в `INTAKE`, `CLARIFICATION` или `FACT_UNKNOWN_MAPPING` до Planning",
-    lambda c: not c.planning_entered and c.return_state in PRE_PLANNING_STATES,
-)
 
 
 @dataclass(frozen=True)
@@ -241,7 +173,7 @@ class Rule:
     source: str
     source_states: frozenset[str]
     triggers: tuple[str, ...]
-    guards: tuple[str, ...]
+    guards: GuardExpr
     guard_text: str
     outcome_kind: OutcomeKind
     targets: tuple[str, ...]
@@ -255,6 +187,8 @@ class Rule:
     target_mode: str | None = None
     notes: str = ""
     excluded_states: frozenset[str] = field(default_factory=frozenset)
+    trigger_qualifiers: tuple[tuple[str, Qualifier], ...] = ()
+    withdrawn: str = ""
 
     def __post_init__(self) -> None:
         unknown = (self.source_states | frozenset(self.targets)) - STATES
@@ -268,6 +202,30 @@ class Rule:
             raise ValueError(f"{self.id}: a self transition has no target of its own")
         if len(self.targets) > 1 and self.routing is None:
             raise ValueError(f"{self.id}: a multi-target rule needs a routing predicate")
+        for trigger_id, _ in self.trigger_qualifiers:
+            if trigger_id not in self.triggers:
+                raise ValueError(f"{self.id}: qualifier for a trigger it does not carry")
+
+    @property
+    def guard_ids(self) -> frozenset[str]:
+        """Every guard this rule can demand, conditions ignored."""
+        return self.guards.guard_ids
+
+    def applies(self, trigger_id: str, context: ResolutionContext) -> bool:
+        """Whether the rule admits this trigger under this context.
+
+        The rule-wide qualifier and, where `03` qualifies one trigger of a
+        multi-trigger row differently from the others, that trigger's own
+        qualifier both have to hold.
+        """
+        if trigger_id not in self.triggers:
+            return False
+        if not self.qualifier(context):
+            return False
+        for candidate, qualifier in self.trigger_qualifiers:
+            if candidate == trigger_id and not qualifier(context):
+                return False
+        return True
 
     @property
     def multi_target(self) -> bool:
@@ -298,7 +256,7 @@ def _rule(
     *,
     states: frozenset[str] | set[str],
     triggers: tuple[str, ...],
-    guards: tuple[str, ...] = (),
+    guards: GuardExpr = NO_GUARDS,
     guard_text: str,
     kind: OutcomeKind = OutcomeKind.STATE_TRANSITION,
     targets: tuple[str, ...] = (),
@@ -312,6 +270,8 @@ def _rule(
     target_mode: str | None = None,
     notes: str = "",
     excluded_states: frozenset[str] = frozenset(),
+    trigger_qualifiers: tuple[tuple[str, Qualifier], ...] = (),
+    withdrawn: str = "",
 ) -> Rule:
     return Rule(
         id=identifier,
@@ -332,6 +292,8 @@ def _rule(
         target_mode=target_mode,
         notes=notes,
         excluded_states=frozenset(excluded_states),
+        trigger_qualifiers=trigger_qualifiers,
+        withdrawn=withdrawn,
     )
 
 
@@ -362,7 +324,7 @@ _SECTION_7: tuple[Rule, ...] = (
         "03 v2.1 §7 строка 2",
         states={"INTAKE"},
         triggers=("INTAKE_ACCEPTED",),
-        guards=("G01_SCOPE",),
+        guards=all_of("G01_SCOPE"),
         guard_text="`G01_SCOPE`",
         targets=("CLARIFICATION",),
         records="Вопрос, scope, актуальность",
@@ -373,8 +335,9 @@ _SECTION_7: tuple[Rule, ...] = (
         "R03",
         "03 v2.1 §7 строка 3",
         states={"INTAKE"},
+        qualifier=PREPARATION_ACTIVE,
         triggers=("PRE_EXPERIMENT_DISMISSED",),
-        guards=("G27_PRE_EXPERIMENT_DISMISSIBLE",),
+        guards=all_of("G27_PRE_EXPERIMENT_DISMISSIBLE"),
         guard_text="`G27_PRE_EXPERIMENT_DISMISSIBLE`",
         kind=OutcomeKind.ADMINISTRATIVE_DISPOSITION,
         records=(
@@ -389,7 +352,7 @@ _SECTION_7: tuple[Rule, ...] = (
         "03 v2.1 §7 строка 4",
         states={"CLARIFICATION"},
         triggers=("CLARIFICATION_COMPLETED",),
-        guards=("G02_CLARIFIED",),
+        guards=all_of("G02_CLARIFIED"),
         guard_text="`G02_CLARIFIED`",
         targets=("FACT_UNKNOWN_MAPPING",),
         records="Цель, ставка, альтернативы, ограничения",
@@ -400,8 +363,9 @@ _SECTION_7: tuple[Rule, ...] = (
         "R05",
         "03 v2.1 §7 строка 5",
         states={"CLARIFICATION"},
+        qualifier=PREPARATION_ACTIVE,
         triggers=("PRE_EXPERIMENT_DISMISSED",),
-        guards=("G27_PRE_EXPERIMENT_DISMISSIBLE",),
+        guards=all_of("G27_PRE_EXPERIMENT_DISMISSIBLE"),
         guard_text="`G27_PRE_EXPERIMENT_DISMISSIBLE`",
         kind=OutcomeKind.ADMINISTRATIVE_DISPOSITION,
         records=_ADMIN_RECORD,
@@ -414,7 +378,7 @@ _SECTION_7: tuple[Rule, ...] = (
         "03 v2.1 §7 строка 6",
         states={"FACT_UNKNOWN_MAPPING"},
         triggers=("MAP_COMPLETED",),
-        guards=("G03_MAP_READY",),
+        guards=all_of("G03_MAP_READY"),
         guard_text="`G03_MAP_READY`",
         targets=("EXPERIMENT_PLANNING",),
         records="Карта, источники, даты, неизвестное",
@@ -425,8 +389,9 @@ _SECTION_7: tuple[Rule, ...] = (
         "R07",
         "03 v2.1 §7 строка 7",
         states={"FACT_UNKNOWN_MAPPING"},
+        qualifier=PREPARATION_ACTIVE,
         triggers=("PRE_EXPERIMENT_DISMISSED",),
-        guards=("G27_PRE_EXPERIMENT_DISMISSIBLE",),
+        guards=all_of("G27_PRE_EXPERIMENT_DISMISSIBLE"),
         guard_text="`G27_PRE_EXPERIMENT_DISMISSIBLE`",
         kind=OutcomeKind.ADMINISTRATIVE_DISPOSITION,
         records=_ADMIN_RECORD,
@@ -439,7 +404,7 @@ _SECTION_7: tuple[Rule, ...] = (
         "03 v2.1 §7 строка 8",
         states={"EXPERIMENT_PLANNING"},
         triggers=("PLAN_COMPLETED",),
-        guards=("G04_PLAN_READY",),
+        guards=all_of("G04_PLAN_READY"),
         guard_text="`G04_PLAN_READY`",
         targets=("DOSSIER_ASSEMBLY",),
         records="Гипотеза, действия, доказательства, условия, срок, лимиты",
@@ -451,7 +416,7 @@ _SECTION_7: tuple[Rule, ...] = (
         "03 v2.1 §7 строка 9",
         states={"DOSSIER_ASSEMBLY"},
         triggers=("DOSSIER_READY",),
-        guards=("G05_DOSSIER_READY",),
+        guards=all_of("G05_DOSSIER_READY"),
         guard_text="`G05_DOSSIER_READY`",
         targets=("TECHNICAL_REVIEW",),
         records="Версия и пробелы",
@@ -463,7 +428,7 @@ _SECTION_7: tuple[Rule, ...] = (
         "03 v2.1 §7 строка 10",
         states={"TECHNICAL_REVIEW"},
         triggers=("TECH_REVIEW_PASSED",),
-        guards=("G06_TECH_PASSED",),
+        guards=all_of("G06_TECH_PASSED"),
         guard_text="`G06_TECH_PASSED`",
         targets=("SYSTEM_ACCEPTANCE",),
         records="Отчёт и версия",
@@ -475,7 +440,7 @@ _SECTION_7: tuple[Rule, ...] = (
         "03 v2.1 §7 строка 11",
         states={"SYSTEM_ACCEPTANCE"},
         triggers=("SYSTEM_ACCEPTED",),
-        guards=("G06_TECH_PASSED",),
+        guards=all_of("G06_TECH_PASSED"),
         guard_text="`G06_TECH_PASSED`; контракт выполнен",
         targets=("USER_ACCEPTANCE",),
         records="Результат, версия, режим",
@@ -488,7 +453,7 @@ _SECTION_7: tuple[Rule, ...] = (
         "03 v2.1 §7 строка 12",
         states={"SYSTEM_ACCEPTANCE"},
         triggers=("SYSTEM_ACCEPTED_WITH_GAPS",),
-        guards=("G06_TECH_PASSED",),
+        guards=all_of("G06_TECH_PASSED"),
         guard_text="`G06_TECH_PASSED`; только допустимые пробелы",
         targets=("USER_ACCEPTANCE",),
         records="Каждый пробел, влияние и версия",
@@ -503,7 +468,12 @@ _SECTION_7: tuple[Rule, ...] = (
         modes=frozenset({"INITIAL", "REVALIDATED"}),
         qualifier=BEFORE_FIRST_START,
         triggers=("USER_ACCEPTED",),
-        guards=("G07_SYSTEM_ACCEPTED", "G08_FULL_USER_ACCEPTED", "G28_EXPERIMENT_STARTABLE"),
+        guards=all_of(
+            "G07_SYSTEM_ACCEPTED",
+            "G08_FULL_USER_ACCEPTED",
+            "G28_EXPERIMENT_STARTABLE",
+            when(MODE_REVALIDATED, "G13_REPEAT_GATES_COMPLETE"),
+        ),
         guard_text=(
             "`G07_SYSTEM_ACCEPTED`, `G08_FULL_USER_ACCEPTED`, `G28_EXPERIMENT_STARTABLE`;"
             " для `REVALIDATED` также `G13_REPEAT_GATES_COMPLETE`"
@@ -524,7 +494,7 @@ _SECTION_7: tuple[Rule, ...] = (
         modes=frozenset({"REVALIDATED"}),
         qualifier=AFTER_FIRST_START,
         triggers=("USER_ACCEPTED",),
-        guards=(
+        guards=all_of(
             "G07_SYSTEM_ACCEPTED",
             "G08_FULL_USER_ACCEPTED",
             "G13_REPEAT_GATES_COMPLETE",
@@ -545,7 +515,7 @@ _SECTION_7: tuple[Rule, ...] = (
         states={"USER_ACCEPTANCE"},
         modes=frozenset({"INITIAL"}),
         triggers=("USER_REJECTED",),
-        guards=("G25_INITIAL_REJECTION_ONLY",),
+        guards=all_of("G25_INITIAL_REJECTION_ONLY"),
         guard_text="`G25_INITIAL_REJECTION_ONLY`",
         targets=("REJECTED_BEFORE_EXECUTION",),
         records="Окончательный отказ, причина, версия, отсутствие прежней приёмки/действия",
@@ -583,7 +553,11 @@ _SECTION_7: tuple[Rule, ...] = (
         "03 v2.1 §7 строка 18",
         states={"EXECUTION"},
         triggers=("EXTERNAL_ACTION_COMPLETED",),
-        guards=("G09_ACTION_AUTHORIZED",),
+        guards=all_of(
+            any_of("G08_FULL_USER_ACCEPTED", "G12_RESUMPTION_ONLY_ACCEPTED"),
+            "G09_ACTION_AUTHORIZED",
+            when(EXPENSE_INVOLVED, "G10_EXPENSE_AUTHORIZED"),
+        ),
         guard_text=(
             "`G08_FULL_USER_ACCEPTED` или `G12_RESUMPTION_ONLY_ACCEPTED`;"
             " `G09_ACTION_AUTHORIZED`; при расходе `G10_EXPENSE_AUTHORIZED`"
@@ -607,17 +581,23 @@ _SECTION_7: tuple[Rule, ...] = (
         ),
         guard_text="Основание зарегистрировано; будущие действия остановлены",
         targets=("EVIDENCE_COLLECTION",),
+        trigger_qualifiers=(("STOP_TRIGGERED", AFTER_FIRST_ACTION),),
         records="Событие, время, данные, остаток ресурсов",
         confirmation="Нет на остановку",
         command="RecordConditionOutcome",
-        notes="Единственное правило каталога с несколькими триггерами одной строки `03`",
+        notes=(
+            "Единственное правило каталога с несколькими триггерами одной строки `03`."
+            " `STOP_TRIGGERED` квалифицирован отдельно: до первого действия остановку"
+            " ведёт R33 с `G22_STOP_JUSTIFIED`, после — эта строка (решение Кирилла от"
+            " 7 сентября 2026)"
+        ),
     ),
     _rule(
         "R20",
         "03 v2.1 §7 строка 20",
         states={"EVIDENCE_COLLECTION"},
         triggers=("EVIDENCE_READY",),
-        guards=("G15_EVIDENCE_READY", "G09_ACTION_AUTHORIZED", "G20_WITHIN_TIMEBOX"),
+        guards=all_of("G15_EVIDENCE_READY", "G09_ACTION_AUTHORIZED", "G20_WITHIN_TIMEBOX"),
         guard_text=(
             "`G15_EVIDENCE_READY`, `G09_ACTION_AUTHORIZED`, `G20_WITHIN_TIMEBOX`;"
             " review/stop не сработали"
@@ -632,7 +612,7 @@ _SECTION_7: tuple[Rule, ...] = (
         "03 v2.1 §7 строка 21",
         states={"EVIDENCE_COLLECTION"},
         triggers=("REVIEW_TRIGGERED",),
-        guards=("G15_EVIDENCE_READY",),
+        guards=all_of("G15_EVIDENCE_READY"),
         guard_text="`G15_EVIDENCE_READY`; review зарегистрирована",
         targets=("REVIEW_CONDITION_HANDLING",),
         records="Условие, доказательства, остаток срока/ресурсов",
@@ -644,7 +624,7 @@ _SECTION_7: tuple[Rule, ...] = (
         "03 v2.1 §7 строка 22",
         states={"EVIDENCE_COLLECTION"},
         triggers=("SUCCESS_TRIGGERED",),
-        guards=("G15_EVIDENCE_READY",),
+        guards=all_of("G15_EVIDENCE_READY"),
         guard_text="`G15_EVIDENCE_READY`; success проверяемо выполнена",
         targets=("EXPERIMENT_CLOSURE",),
         records="Условие, доказательства, дата",
@@ -656,7 +636,7 @@ _SECTION_7: tuple[Rule, ...] = (
         "03 v2.1 §7 строка 23",
         states={"EVIDENCE_COLLECTION"},
         triggers=("STOP_TRIGGERED",),
-        guards=("G15_EVIDENCE_READY", "G22_STOP_JUSTIFIED"),
+        guards=all_of("G15_EVIDENCE_READY", "G22_STOP_JUSTIFIED"),
         guard_text="`G15_EVIDENCE_READY`, `G22_STOP_JUSTIFIED`",
         targets=("EXPERIMENT_CLOSURE",),
         records="Условие, данные и обязательства",
@@ -679,7 +659,7 @@ _SECTION_7: tuple[Rule, ...] = (
         "03 v2.1 §7 строка 25",
         states={"EXPERIMENT_CLOSURE"},
         triggers=("CLOSURE_COMPLETED",),
-        guards=("G16_CLOSURE_COMPLETE", "G19_NO_OUTSTANDING_OBLIGATIONS"),
+        guards=all_of("G16_CLOSURE_COMPLETE", "G19_NO_OUTSTANDING_OBLIGATIONS"),
         guard_text="`G16_CLOSURE_COMPLETE`, `G19_NO_OUTSTANDING_OBLIGATIONS`",
         targets=("DECISION_UPDATE",),
         records="Closure Report, baseline, предварительный статус",
@@ -692,7 +672,7 @@ _SECTION_7: tuple[Rule, ...] = (
         states={"DECISION_UPDATE"},
         qualifier=COUNTED,
         triggers=("DECISION_RECORDED",),
-        guards=("G17_DECISION_UPDATE_COMPLETE", "G18_COUNTED"),
+        guards=all_of("G17_DECISION_UPDATE_COMPLETE", "G18_COUNTED"),
         guard_text="`G17_DECISION_UPDATE_COMPLETE`, `G18_COUNTED`",
         targets=("CLOSED_COUNTED",),
         records="Решение, уверенность, следующий шаг и доказательство зачёта",
@@ -705,7 +685,7 @@ _SECTION_7: tuple[Rule, ...] = (
         states={"DECISION_UPDATE"},
         qualifier=NOT_COUNTED,
         triggers=("DECISION_RECORDED",),
-        guards=("G17_DECISION_UPDATE_COMPLETE",),
+        guards=all_of("G17_DECISION_UPDATE_COMPLETE"),
         guard_text="`G17_DECISION_UPDATE_COMPLETE`; `G18_COUNTED` не выполнен",
         targets=("CLOSED_NOT_COUNTED",),
         records="Решение, причина незачёта и следующий шаг",
@@ -722,7 +702,7 @@ _SECTION_8: tuple[Rule, ...] = (
         "03 v2.1 §8 строка 1",
         states={"EXECUTION"},
         triggers=("TR_ACTION_WITHIN_PACKAGE",),
-        guards=("G09_ACTION_AUTHORIZED", "G11_PACKAGE_IN_BOUNDS"),
+        guards=all_of("G09_ACTION_AUTHORIZED", "G11_PACKAGE_IN_BOUNDS"),
         guard_text="`G09_ACTION_AUTHORIZED`, `G11_PACKAGE_IN_BOUNDS`; расхода нет",
         kind=OutcomeKind.SELF_TRANSITION,
         records="Проверка границ, действие и ожидаемое доказательство",
@@ -734,7 +714,7 @@ _SECTION_8: tuple[Rule, ...] = (
         "03 v2.1 §8 строка 2",
         states={"EXECUTION"},
         triggers=("TR_ACTION_OUTSIDE_PACKAGE_AUTHORIZED",),
-        guards=("G09_ACTION_AUTHORIZED",),
+        guards=all_of("G09_ACTION_AUTHORIZED"),
         guard_text="Есть индивидуальный `G09_ACTION_AUTHORIZED`; расхода нет",
         kind=OutcomeKind.SELF_TRANSITION,
         records="Действие, адресат, данные, риск, подтверждение",
@@ -746,7 +726,7 @@ _SECTION_8: tuple[Rule, ...] = (
         "03 v2.1 §8 строка 3",
         states={"EXECUTION"},
         triggers=("EXPENSE_REQUESTED",),
-        guards=("G10_EXPENSE_AUTHORIZED",),
+        guards=all_of("G10_EXPENSE_AUTHORIZED"),
         guard_text="`G10_EXPENSE_AUTHORIZED`",
         kind=OutcomeKind.SELF_TRANSITION,
         records="Сумма, назначение, риск, подтверждение, факт",
@@ -770,29 +750,29 @@ _SECTION_8: tuple[Rule, ...] = (
         states=PRE_PLANNING_STATES,
         qualifier=BEFORE_PLANNING,
         triggers=("PRE_EXPERIMENT_DISMISSED",),
-        guards=("G27_PRE_EXPERIMENT_DISMISSIBLE",),
+        guards=all_of("G27_PRE_EXPERIMENT_DISMISSIBLE"),
         guard_text="`G27_PRE_EXPERIMENT_DISMISSIBLE`",
         kind=OutcomeKind.ADMINISTRATIVE_DISPOSITION,
         records=_ADMIN_RECORD,
         confirmation=_ADMIN_CONFIRM,
         command="DismissPreExperiment",
-        notes=(
-            "Строка §8 повторяет §7 строки 3, 5 и 7 для тех же трёх состояний и того же"
-            " триггера: содержательного различия между R32 и R03/R05/R07 в `03` нет"
+        withdrawn=(
+            "Дублирующая строка, а не отдельное исполнимое правило: §8 строка 5 повторяет"
+            " §7 строки 3, 5 и 7 для тех же состояний, того же триггера и того же `G27`."
+            " Решение Кирилла от 7 сентября 2026: R32 выведен из активного каталога,"
+            " идентификатор сохранён и не переиспользуется; строка удаляется в"
+            " продуктовом кандидате `03 v2.2`"
         ),
+        notes="Выведен из активного каталога; активная развязка — R03/R05/R07 и R69",
     ),
     _rule(
         "R33",
         "03 v2.1 §8 строка 6",
         states=NON_TERMINAL_STATES,
-        excluded_states=frozenset({"EXECUTION", "EVIDENCE_COLLECTION"}),
-        qualifier=Qualifier(
-            "AFTER_PLANNING_BEFORE_FIRST_ACTION",
-            "после входа в Experiment Planning, но до первого действия",
-            lambda c: c.planning_entered and not c.countable_external_action,
-        ),
+        excluded_states=frozenset({"EVIDENCE_COLLECTION"}),
+        qualifier=AFTER_PLANNING_BEFORE_FIRST_ACTION,
         triggers=("STOP_TRIGGERED",),
-        guards=("G22_STOP_JUSTIFIED",),
+        guards=all_of("G22_STOP_JUSTIFIED"),
         guard_text="`G22_STOP_JUSTIFIED`; основание зарегистрировано",
         targets=("EVIDENCE_COLLECTION",),
         records=(
@@ -801,8 +781,11 @@ _SECTION_8: tuple[Rule, ...] = (
         confirmation="Нет на безопасную остановку",
         command="RecordConditionOutcome",
         notes=(
-            "`EXECUTION` и `EVIDENCE_COLLECTION` исключены: для того же триггера их"
-            " называют поимённо §7 строки 19 и 23 (R19, R23)"
+            "Развязка с §7 (решение Кирилла от 7 сентября 2026): `EXECUTION` +"
+            " `STOP_TRIGGERED` до первого действия — это R33, потому что только он"
+            " требует `G22_STOP_JUSTIFIED` и фиксацию отсутствия"
+            " `G24_COUNTABLE_EXTERNAL_ACTION`; после первого действия — R19."
+            " `EVIDENCE_COLLECTION` исключено: его называет поимённо §7 строка 23 (R23)"
         ),
     ),
     _rule(
@@ -936,7 +919,7 @@ _SECTION_8: tuple[Rule, ...] = (
         "03 v2.1 §8 строка 17",
         states={"REVIEW_CONDITION_HANDLING"},
         triggers=("TR_REVIEW_CONTINUE_UNCHANGED",),
-        guards=("G21_REVIEW_RESOLVED", "G20_WITHIN_TIMEBOX"),
+        guards=all_of("G21_REVIEW_RESOLVED", "G20_WITHIN_TIMEBOX"),
         guard_text="`G21_REVIEW_RESOLVED`; версия неизменна; `G20_WITHIN_TIMEBOX`",
         targets=("USER_ACCEPTANCE",),
         target_mode="RESUMPTION_ONLY",
@@ -950,7 +933,9 @@ _SECTION_8: tuple[Rule, ...] = (
         states={"USER_ACCEPTANCE"},
         modes=frozenset({"RESUMPTION_ONLY"}),
         triggers=("RESUMPTION_CONFIRMED",),
-        guards=("G12_RESUMPTION_ONLY_ACCEPTED", "G14_FRESHNESS_CHECKED", "G20_WITHIN_TIMEBOX"),
+        guards=all_of(
+            "G12_RESUMPTION_ONLY_ACCEPTED", "G14_FRESHNESS_CHECKED", "G20_WITHIN_TIMEBOX"
+        ),
         guard_text=(
             "`G12_RESUMPTION_ONLY_ACCEPTED`, `G14_FRESHNESS_CHECKED`, `G20_WITHIN_TIMEBOX`"
         ),
@@ -964,7 +949,7 @@ _SECTION_8: tuple[Rule, ...] = (
         "03 v2.1 §8 строка 19",
         states={"REVIEW_CONDITION_HANDLING"},
         triggers=("TR_REVIEW_REPLAN_MATERIAL",),
-        guards=("G21_REVIEW_RESOLVED",),
+        guards=all_of("G21_REVIEW_RESOLVED"),
         guard_text="`G21_REVIEW_RESOLVED`; изменение материально",
         targets=("REVALIDATION_REQUIRED",),
         records="Решение, изменение и точка возврата",
@@ -976,7 +961,7 @@ _SECTION_8: tuple[Rule, ...] = (
         "03 v2.1 §8 строка 20",
         states={"REVIEW_CONDITION_HANDLING"},
         triggers=("TR_REVIEW_CLOSE_STOP_OR_INCONCLUSIVE",),
-        guards=("G22_STOP_JUSTIFIED",),
+        guards=all_of("G22_STOP_JUSTIFIED"),
         guard_text="Для stop `G22_STOP_JUSTIFIED`; данные достаточны для честного Closure",
         targets=("EXPERIMENT_CLOSURE",),
         records="Выбор, данные, предварительный зачёт",
@@ -1038,7 +1023,7 @@ _SECTION_9: tuple[Rule, ...] = (
         "03 v2.1 §9 строка 4",
         states={"PAUSED_USER"},
         triggers=("TR_USER_RESPONSE_RECEIVED",),
-        guards=("G14_FRESHNESS_CHECKED",),
+        guards=all_of("G14_FRESHNESS_CHECKED"),
         guard_text=("`G14_FRESHNESS_CHECKED`; нет материального изменения/потери актуальности"),
         targets=tuple(sorted(ACTIVE_STATES)),
         routing=RETURN_STATE,
@@ -1064,7 +1049,7 @@ _SECTION_9: tuple[Rule, ...] = (
         states={"PAUSED_USER"},
         qualifier=RETURN_BEFORE_PLANNING,
         triggers=("RELEVANCE_LOST",),
-        guards=("G27_PRE_EXPERIMENT_DISMISSIBLE",),
+        guards=all_of("G27_PRE_EXPERIMENT_DISMISSIBLE"),
         guard_text="`G27_PRE_EXPERIMENT_DISMISSIBLE`",
         kind=OutcomeKind.ADMINISTRATIVE_DISPOSITION,
         records=_ADMIN_RECORD,
@@ -1104,7 +1089,7 @@ _SECTION_9: tuple[Rule, ...] = (
         states={"PAUSED_EXTERNAL"},
         qualifier=OPERATIONAL_WAIT,
         triggers=("EXTERNAL_RESPONSE_RECEIVED",),
-        guards=("G14_FRESHNESS_CHECKED",),
+        guards=all_of("G14_FRESHNESS_CHECKED"),
         guard_text=(
             "`G14_FRESHNESS_CHECKED`; ответ относится к текущему эксперименту; день 14 не достигнут"
         ),
@@ -1153,7 +1138,7 @@ _SECTION_9: tuple[Rule, ...] = (
         states={"PAUSED_USER", "PAUSED_EXTERNAL"},
         qualifier=DEFERRED_DECISION,
         triggers=("TR_DEFERRED_CONDITION_MET",),
-        guards=("G14_FRESHNESS_CHECKED",),
+        guards=all_of("G14_FRESHNESS_CHECKED"),
         guard_text="`G14_FRESHNESS_CHECKED`; условие проверяемо",
         targets=("DECISION_UPDATE",),
         records="Доказательство и варианты",
@@ -1178,7 +1163,7 @@ _SECTION_9: tuple[Rule, ...] = (
         states=PRE_PLANNING_STATES,
         qualifier=BEFORE_PLANNING,
         triggers=("RELEVANCE_LOST",),
-        guards=("G27_PRE_EXPERIMENT_DISMISSIBLE",),
+        guards=all_of("G27_PRE_EXPERIMENT_DISMISSIBLE"),
         guard_text="`G27_PRE_EXPERIMENT_DISMISSIBLE`",
         kind=OutcomeKind.ADMINISTRATIVE_DISPOSITION,
         records=_ADMIN_RECORD,
@@ -1216,6 +1201,7 @@ _SECTION_10_1: tuple[Rule, ...] = (
         "R65",
         "03 v2.1 §10.1 строка 1",
         states=PREPARATION_STATES,
+        qualifier=BEFORE_FIRST_USER_ACCEPTANCE,
         triggers=("PREPARATION_BUDGET_CHECK",),
         guard_text="Учтено 45 минут активной подготовки",
         kind=OutcomeKind.SELF_TRANSITION,
@@ -1231,6 +1217,7 @@ _SECTION_10_1: tuple[Rule, ...] = (
         "R66",
         "03 v2.1 §10.1 строка 2",
         states=PREPARATION_STATES,
+        qualifier=BEFORE_FIRST_USER_ACCEPTANCE,
         triggers=("PREPARATION_LIMIT_REACHED",),
         guard_text="Учтено 60 минут подготовки",
         kind=OutcomeKind.SELF_TRANSITION,
@@ -1270,7 +1257,7 @@ _SECTION_10_1: tuple[Rule, ...] = (
         states=PREPARATION_STATES,
         qualifier=SUSPENDED_BEFORE_PLANNING,
         triggers=("PRE_EXPERIMENT_DISMISSED",),
-        guards=("G27_PRE_EXPERIMENT_DISMISSIBLE",),
+        guards=all_of("G27_PRE_EXPERIMENT_DISMISSIBLE"),
         guard_text="`G27_PRE_EXPERIMENT_DISMISSIBLE`",
         kind=OutcomeKind.ADMINISTRATIVE_DISPOSITION,
         records=_ADMIN_RECORD,
@@ -1385,7 +1372,7 @@ _SECTION_16_1: tuple[Rule, ...] = (
         "03 v2.1 §16.1 строка 1",
         states=TERMINAL_STATES,
         triggers=("LATE_EXTERNAL_RESPONSE_RECEIVED",),
-        guards=("G26_LATE_EVIDENCE_ONLY",),
+        guards=all_of("G26_LATE_EVIDENCE_ONLY"),
         guard_text="`G26_LATE_EVIDENCE_ONLY`",
         kind=OutcomeKind.TERMINAL_ANNOTATION,
         records="Новая версия late evidence, источник, дата, связь с кейсом; запрет пересчёта",
@@ -1411,32 +1398,45 @@ _SECTION_16_1: tuple[Rule, ...] = (
     ),
 )
 
-RULE_CATALOG: tuple[Rule, ...] = (
-    _SECTION_7
-    + _SECTION_8
-    + _SECTION_9
-    + _SECTION_10_1
-    + _SECTION_10_2
-    + _SECTION_10_3
-    + _SECTION_16_1
-)
-
-RULES_BY_ID: dict[str, Rule] = {rule.id: rule for rule in RULE_CATALOG}
-
-#: Rule counts per source table, exactly as `17 v0.3` §1.3 states them.
-SECTION_COUNTS: dict[str, int] = {
-    "03 §7": len(_SECTION_7),
-    "03 §8": len(_SECTION_8),
-    "03 §9": len(_SECTION_9),
-    "03 §10.1": len(_SECTION_10_1),
-    "03 §10.2": len(_SECTION_10_2),
-    "03 §10.3": len(_SECTION_10_3),
-    "03 §16.1": len(_SECTION_16_1),
+_SECTIONS: dict[str, tuple[Rule, ...]] = {
+    "03 §7": _SECTION_7,
+    "03 §8": _SECTION_8,
+    "03 §9": _SECTION_9,
+    "03 §10.1": _SECTION_10_1,
+    "03 §10.2": _SECTION_10_2,
+    "03 §10.3": _SECTION_10_3,
+    "03 §16.1": _SECTION_16_1,
 }
+
+#: Every parsed row, including the one withdrawn from execution. Kept so a
+#: withdrawn identifier stays visible and is never reused for a new rule.
+ALL_RULES: tuple[Rule, ...] = tuple(rule for section in _SECTIONS.values() for rule in section)
+
+#: The rules the resolver may return: 77 after the withdrawal of R32.
+RULE_CATALOG: tuple[Rule, ...] = tuple(rule for rule in ALL_RULES if not rule.withdrawn)
+
+WITHDRAWN_RULES: tuple[Rule, ...] = tuple(rule for rule in ALL_RULES if rule.withdrawn)
+
+RULES_BY_ID: dict[str, Rule] = {rule.id: rule for rule in ALL_RULES}
+
+#: Active rule counts per source table. `03 §8` holds 20 of its 21 parsed rows:
+#: строка 5 (R32) is withdrawn as a duplicate of §7 строк 3, 5 и 7.
+SECTION_COUNTS: dict[str, int] = {
+    name: sum(1 for rule in section if not rule.withdrawn) for name, section in _SECTIONS.items()
+}
+
+#: Which active rules each trigger can start. Built from the catalogue rather
+#: than restated next to the registry, so the two cannot drift apart.
+TRIGGER_RULE_INDEX: dict[str, tuple[str, ...]] = {}
+for _rule_entry in RULE_CATALOG:
+    for _trigger_id in _rule_entry.triggers:
+        TRIGGER_RULE_INDEX[_trigger_id] = TRIGGER_RULE_INDEX.get(_trigger_id, ()) + (
+            _rule_entry.id,
+        )
 
 
 def rules_for_state(state: str) -> tuple[Rule, ...]:
-    """Every rule whose source states admit `state`, exclusions applied."""
+    """Every active rule whose source states admit `state`, exclusions applied."""
     return tuple(
         rule
         for rule in RULE_CATALOG

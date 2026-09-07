@@ -1,9 +1,10 @@
 """TB-06 (first part): RuleCatalog, TriggerRegistry and the resolver.
 
-T01 partial per `PLS-069`–`PLS-072`: the catalogue is complete at 78 rules, adds
-nothing `03 v2.1` does not contain, and every rule reaches exactly one command
-of the `17 v0.3` §1.2 registry. T20 partial: the twelve forbidden rows of `03`
-§11 have no route through the resolver.
+T01 partial per `PLS-069`–`PLS-072`: the catalogue parses all 78 rows of the
+`03 v2.1` tables, executes the 77 that remain after the withdrawal of the
+duplicate R32, adds nothing `03 v2.1` does not contain, and reaches every rule
+through exactly one command of the `17` §1.2 registry. T20 partial: the twelve
+forbidden rows of `03` §11 have no route through the resolver.
 
 The catalogue's counts are checked against `17 v0.3` §1.3 and its command
 coverage against §1.5 — both transcribed here from the specification, so a test
@@ -16,11 +17,15 @@ identifiers and boolean context (`22` §0.3).
 
 from __future__ import annotations
 
+import re
+from dataclasses import replace
 from itertools import product
+from unittest.mock import patch
 
 import pytest
 
-from pls.state_machine import ACTIVE_STATES, STATES
+from pls.state_machine import ACTIVE_STATES, STATES, resolver
+from pls.state_machine.context import USER_ACCEPTANCE_MODES, ResolutionContext
 from pls.state_machine.resolver import (
     AmbiguousRule,
     NoRuleApplies,
@@ -29,24 +34,28 @@ from pls.state_machine.resolver import (
     resolve,
 )
 from pls.state_machine.rules import (
+    ALL_RULES,
     RULE_CATALOG,
     RULES_BY_ID,
     SECTION_COUNTS,
-    USER_ACCEPTANCE_MODES,
+    TRIGGER_RULE_INDEX,
+    WITHDRAWN_RULES,
     OutcomeKind,
-    ResolutionContext,
 )
 from pls.state_machine.triggers import (
+    COMPANION_EVENTS,
     JOURNAL_ONLY_EVENTS,
     PRODUCT_EVENTS,
     TRIGGERS,
     UnknownTrigger,
 )
 
-# `17 v0.3` §1.3, таблица «Источник в 03 → Правил».
+# `17 v0.3` §1.3, таблица «Источник в 03 → Правил», с поправкой решения Кирилла
+# от 7 сентября 2026: §8 строка 5 (R32) выведена из активного каталога как
+# дублирующая, поэтому активных правил 77, а не 78.
 SPEC_SECTION_COUNTS = {
     "03 §7": 27,
-    "03 §8": 21,
+    "03 §8": 20,
     "03 §9": 16,
     "03 §10.1": 6,
     "03 §10.2": 4,
@@ -58,16 +67,16 @@ SPEC_SECTION_COUNTS = {
 SPEC_OUTCOME_COUNTS = {
     OutcomeKind.STATE_TRANSITION: 59,
     OutcomeKind.SELF_TRANSITION: 10,
-    OutcomeKind.ADMINISTRATIVE_DISPOSITION: 7,
+    OutcomeKind.ADMINISTRATIVE_DISPOSITION: 6,
     OutcomeKind.TERMINAL_ANNOTATION: 1,
     OutcomeKind.LINKED_CASE_CREATION: 1,
 }
 
-# `17 v0.3` §1.5, таблица «Команда → Правила», 78/78.
+# `17 v0.3` §1.5, таблица «Команда → Правила», с исключением R32: 77/77.
 SPEC_COMMAND_COVERAGE = {
     "SubmitOpportunity": ["R01"],
     "CompleteStage": ["R02", "R04", "R06", "R08"],
-    "DismissPreExperiment": ["R03", "R05", "R07", "R32", "R54", "R63", "R69"],
+    "DismissPreExperiment": ["R03", "R05", "R07", "R54", "R63", "R69"],
     "PublishRevision": ["R09"],
     "CommitGateRecord": ["R10", "R11", "R12", "R34", "R35", "R36"],
     "ConsumeDecisionIntent": ["R13", "R14", "R15", "R16", "R17", "R37", "R45", "R51"],
@@ -105,49 +114,84 @@ def _contexts() -> list[ResolutionContext]:
     contexts, and 2**8 × 3 combinations are cheap enough to check them all.
     """
     out = []
-    for flags in product([False, True], repeat=8):
-        planning, started, action, prep, load, deferred, counted, unrecorded = flags
+    for flags in product([False, True], repeat=10):
+        (
+            planning,
+            accepted,
+            started,
+            action,
+            prep,
+            load,
+            deferred,
+            counted,
+            unrecorded,
+            expense,
+        ) = flags
         for return_state in (None, "INTAKE", "EXECUTION"):
-            out.append(
-                ResolutionContext(
-                    planning_entered=planning,
-                    experiment_started=started,
-                    countable_external_action=action,
-                    preparation_suspended=prep,
-                    workload_suspended=load,
-                    deferred_decision_pending=deferred,
-                    counted=counted,
-                    unrecorded_available_data=unrecorded,
-                    return_state=return_state,
+            for mode in (None, *sorted(USER_ACCEPTANCE_MODES)):
+                out.append(
+                    ResolutionContext(
+                        planning_entered=planning,
+                        first_user_acceptance_entered=accepted,
+                        experiment_started=started,
+                        countable_external_action=action,
+                        preparation_suspended=prep,
+                        workload_suspended=load,
+                        deferred_decision_pending=deferred,
+                        counted=counted,
+                        unrecorded_available_data=unrecorded,
+                        expense_involved=expense,
+                        user_acceptance_mode=mode,
+                        return_state=return_state,
+                    )
                 )
-            )
     return out
 
 
 CONTEXTS = _contexts()
 
 
-def _keys() -> list[tuple[str, str | None, str]]:
-    keys = []
-    for state in sorted(STATES):
-        modes = sorted(USER_ACCEPTANCE_MODES) if state == "USER_ACCEPTANCE" else [None]
-        for mode, trigger_id in product(modes, sorted(TRIGGERS)):
-            keys.append((state, mode, trigger_id))
-    return keys
+def _keys() -> list[tuple[str, str]]:
+    return [(state, trigger_id) for state in sorted(STATES) for trigger_id in sorted(TRIGGERS)]
 
 
 # --- RuleCatalog: `17 v0.3` §1.3 -------------------------------------------
 
 
-def test_the_catalogue_holds_exactly_78_rules() -> None:
-    assert len(RULE_CATALOG) == 78
-    assert len(RULES_BY_ID) == 78
-    assert [rule.id for rule in RULE_CATALOG] == [f"R{n:02d}" for n in range(1, 79)]
+def test_the_catalogue_holds_77_active_rules_of_78_parsed_rows() -> None:
+    """Кирилл, 7 сентября 2026: R32 is a duplicate row, not a separate rule."""
+    assert len(ALL_RULES) == 78
+    assert [rule.id for rule in ALL_RULES] == [f"R{n:02d}" for n in range(1, 79)]
+    assert len(RULE_CATALOG) == 77
+    assert [rule.id for rule in WITHDRAWN_RULES] == ["R32"]
+
+
+def test_the_withdrawn_identifier_is_kept_and_not_reused() -> None:
+    """The number is not recycled and the row stays readable with its reason."""
+    withdrawn = RULES_BY_ID["R32"]
+    assert withdrawn.withdrawn
+    assert withdrawn not in RULE_CATALOG
+    assert [rule.id for rule in RULE_CATALOG].count("R32") == 0
+    assert len({rule.id for rule in ALL_RULES}) == 78
+
+
+def test_the_dismissal_of_a_pre_planning_entry_now_resolves() -> None:
+    """R03/R05/R07 while preparation runs, R69 once it is suspended."""
+    active = ResolutionContext(preparation_suspended=False)
+    suspended = ResolutionContext(preparation_suspended=True)
+    for state, rule_id in (
+        ("INTAKE", "R03"),
+        ("CLARIFICATION", "R05"),
+        ("FACT_UNKNOWN_MAPPING", "R07"),
+    ):
+        assert resolve(state, "PRE_EXPERIMENT_DISMISSED", active).rule.id == rule_id
+        assert resolve(state, "PRE_EXPERIMENT_DISMISSED", suspended).rule.id == "R69"
+    assert RULES_BY_ID["R69"].confirmation == "Да"
 
 
 def test_each_source_table_contributes_the_rules_17_counts() -> None:
     assert SECTION_COUNTS == SPEC_SECTION_COUNTS
-    assert sum(SPEC_SECTION_COUNTS.values()) == 78
+    assert sum(SPEC_SECTION_COUNTS.values()) == 77
 
 
 def test_every_rule_has_exactly_one_outcome_kind_in_the_stated_proportions() -> None:
@@ -178,15 +222,19 @@ def test_only_the_genesis_rule_has_no_source_state() -> None:
     assert without_source[0].creates_case is True
 
 
-def test_command_coverage_is_78_of_78() -> None:
-    """`17 v0.3` §1.5: exactly one command path per rule, no rule left over."""
+def test_command_coverage_is_77_of_77() -> None:
+    """`17` §1.5: exactly one command path per rule, no rule left over.
+
+    77 after the withdrawal of R32; `DismissPreExperiment` keeps six rules, and
+    no other row of the §1.5 table changes.
+    """
     actual: dict[str, list[str]] = {}
     for rule in RULE_CATALOG:
         actual.setdefault(rule.command, []).append(rule.id)
     assert {k: sorted(v) for k, v in actual.items()} == {
         k: sorted(v) for k, v in SPEC_COMMAND_COVERAGE.items()
     }
-    assert sum(len(v) for v in SPEC_COMMAND_COVERAGE.values()) == 78
+    assert sum(len(v) for v in SPEC_COMMAND_COVERAGE.values()) == 77
 
 
 def test_multi_target_rules_carry_a_routing_predicate() -> None:
@@ -207,17 +255,103 @@ def test_the_routing_predicate_of_r64_follows_pls_068() -> None:
     assert rule.target_for(without) == "EXPERIMENT_CLOSURE"
 
 
+# --- Guards as an executable requirement: `17 v0.3` §1.3, §2 --------------
+
+
+def test_a_conditional_guard_is_demanded_only_under_its_condition() -> None:
+    """`03 v2.1` §7 строка 13: `G13` "для `REVALIDATED` также"."""
+    rule = RULES_BY_ID["R13"]
+    initial = ResolutionContext(user_acceptance_mode="INITIAL")
+    revalidated = ResolutionContext(user_acceptance_mode="REVALIDATED")
+
+    (initial_set,) = rule.guards.alternatives(initial)
+    (revalidated_set,) = rule.guards.alternatives(revalidated)
+    assert initial_set == {
+        "G07_SYSTEM_ACCEPTED",
+        "G08_FULL_USER_ACCEPTED",
+        "G28_EXPERIMENT_STARTABLE",
+    }
+    assert revalidated_set == initial_set | {"G13_REPEAT_GATES_COMPLETE"}
+    assert "G13_REPEAT_GATES_COMPLETE" in rule.guard_ids
+
+
+def test_alternative_bases_are_both_admissible_and_neither_is_a_default() -> None:
+    """`03 v2.1` §7 строка 18: `G08` **or** `G12`, plus `G10` only при расходе."""
+    rule = RULES_BY_ID["R18"]
+    without_expense = ResolutionContext(expense_involved=False)
+    with_expense = ResolutionContext(expense_involved=True)
+
+    assert set(rule.guards.alternatives(without_expense)) == {
+        frozenset({"G08_FULL_USER_ACCEPTED", "G09_ACTION_AUTHORIZED"}),
+        frozenset({"G12_RESUMPTION_ONLY_ACCEPTED", "G09_ACTION_AUTHORIZED"}),
+    }
+    assert set(rule.guards.alternatives(with_expense)) == {
+        frozenset({"G08_FULL_USER_ACCEPTED", "G09_ACTION_AUTHORIZED", "G10_EXPENSE_AUTHORIZED"}),
+        frozenset(
+            {"G12_RESUMPTION_ONLY_ACCEPTED", "G09_ACTION_AUTHORIZED", "G10_EXPENSE_AUTHORIZED"}
+        ),
+    }
+    # `G09` is demanded whatever basis is taken; neither acceptance guard is.
+    assert rule.guards.required(with_expense) == {
+        "G09_ACTION_AUTHORIZED",
+        "G10_EXPENSE_AUTHORIZED",
+    }
+
+
+def test_the_guard_text_of_every_rule_agrees_with_its_executable_guards() -> None:
+    """`guard_text` documents the `03` column; the expression is the semantics.
+
+    Every `G`-identifier written in the column is either demanded by the
+    expression or is one of the three rows where `03` names a guard in order to
+    require its **absence** — those conditions are carried by the rule's
+    qualifier, and demanding the guard there would invert the row.
+    """
+    negated = {
+        "R17": {"G24_COUNTABLE_EXTERNAL_ACTION"},  # действие ещё не выполнено
+        "R27": {"G18_COUNTED"},  # `G18_COUNTED` не выполнен
+        "R74": {"G10_EXPENSE_AUTHORIZED"},  # guard не выполнен
+    }
+    for rule in RULE_CATALOG:
+        mentioned = set(re.findall(r"G\d{2}_[A-Z_]+", rule.guard_text))
+        assert mentioned - rule.guard_ids == negated.get(rule.id, set()), rule.id
+        assert rule.guard_ids <= mentioned, rule.id
+
+    assert RULES_BY_ID["R17"].qualifier.name == "BEFORE_FIRST_ACTION"
+    assert RULES_BY_ID["R27"].qualifier.name == "NOT_COUNTED"
+
+
 # --- TriggerRegistry: `17 v0.3` §1.4 ---------------------------------------
 
 
-def test_the_registry_is_closed_at_65_identifiers() -> None:
-    assert len(TRIGGERS) == 65
+def test_the_registry_is_closed_at_64_identifiers() -> None:
+    """52 события §4 − 5 journal-only − 1 companion − 1 расщеплённое, +2, +17."""
+    assert len(TRIGGERS) == 64
     kinds = {kind: 0 for kind in ("product", "product_split", "technical")}
     for entry in TRIGGERS.values():
         kinds[entry.kind] += 1
-    # 52 события §4 − 5 journal-only − 1 расщеплённое = 46 прямых product-триггеров
-    assert kinds == {"product": 46, "product_split": 2, "technical": 17}
+    assert kinds == {"product": 45, "product_split": 2, "technical": 17}
     assert len(PRODUCT_EVENTS) == 52
+
+
+def test_experiment_started_is_a_companion_event_not_an_input() -> None:
+    """`03 v2.1` §7 строка 13: it is written with `USER_ACCEPTED`, not instead of it.
+
+    Admitting it as a trigger would offer a second way into R13 and, worse, a
+    way to claim a start without the acceptance that justifies it.
+    """
+    assert COMPANION_EVENTS == ("EXPERIMENT_STARTED",)
+    assert "EXPERIMENT_STARTED" in PRODUCT_EVENTS
+    assert "EXPERIMENT_STARTED" not in TRIGGERS
+    with pytest.raises(UnknownTrigger):
+        resolve("USER_ACCEPTANCE", "EXPERIMENT_STARTED", ResolutionContext())
+    assert "EXPERIMENT_STARTED" in RULES_BY_ID["R13"].notes
+
+
+def test_every_trigger_of_the_registry_starts_at_least_one_active_rule() -> None:
+    """The claim §1.4 makes about the registry, checked against the catalogue."""
+    unused = sorted(set(TRIGGERS) - set(TRIGGER_RULE_INDEX))
+    assert unused == []
+    assert set(TRIGGER_RULE_INDEX) <= set(TRIGGERS)
 
 
 def test_journal_only_events_are_not_inputs_of_the_state_machine() -> None:
@@ -236,12 +370,34 @@ def test_every_rule_trigger_belongs_to_the_registry() -> None:
             assert trigger_id in TRIGGERS, f"{rule.id} names an unregistered trigger"
 
 
+# `17 v0.3` §1.4, таблица технических триггеров: правило → идентификатор.
+SPEC_TECHNICAL_TRIGGERS = {
+    "R28": "TR_ACTION_WITHIN_PACKAGE",
+    "R29": "TR_ACTION_OUTSIDE_PACKAGE_AUTHORIZED",
+    "R38": "TR_REWORK_ROUTED",
+    "R40": "TR_REVALIDATION_ROUTED",
+    "R41": "TR_ESCALATION_RESOLUTION_CHOSEN",
+    "R43": "TR_ESCALATION_CLOSURE_CHOSEN",
+    "R44": "TR_REVIEW_CONTINUE_UNCHANGED",
+    "R46": "TR_REVIEW_REPLAN_MATERIAL",
+    "R47": "TR_REVIEW_CLOSE_STOP_OR_INCONCLUSIVE",
+    "R48": "TR_UNRECORDED_EVIDENCE_FOUND",
+    "R52": "TR_USER_RESPONSE_RECEIVED",
+    "R61": "TR_DEFERRED_CONDITION_MET",
+    "R68": "TR_SCOPE_NARROWED_OR_DATA_ADDED",
+    "R70": "TR_USER_CLOSES_CASE",
+    "R72": "TR_WORKLOAD_LIMIT_NOT_EXTENDED",
+    "R73": "TR_WORKLOAD_EXCESS_APPROVED",
+    "R78": "TR_LATE_RESPONSE_REQUIRES_NEW_CASE",
+}
+
+
 def test_every_technical_trigger_serves_the_rule_17_binds_it_to() -> None:
-    for entry in TRIGGERS.values():
-        if entry.kind != "technical":
-            continue
-        (rule_id,) = entry.rule_ids
-        assert entry.id in RULES_BY_ID[rule_id].triggers
+    technical = {entry.id for entry in TRIGGERS.values() if entry.kind == "technical"}
+    assert technical == set(SPEC_TECHNICAL_TRIGGERS.values())
+    for rule_id, trigger_id in SPEC_TECHNICAL_TRIGGERS.items():
+        assert RULES_BY_ID[rule_id].triggers == (trigger_id,)
+        assert TRIGGER_RULE_INDEX[trigger_id] == (rule_id,)
 
 
 def test_an_unknown_identifier_is_refused_before_any_state_is_read() -> None:
@@ -300,14 +456,16 @@ def test_user_accepted_is_discriminated_by_the_immutable_start() -> None:
     first = resolve(
         "USER_ACCEPTANCE",
         "USER_ACCEPTED",
-        ResolutionContext(planning_entered=True, experiment_started=False),
-        mode="REVALIDATED",
+        ResolutionContext(
+            planning_entered=True, experiment_started=False, user_acceptance_mode="REVALIDATED"
+        ),
     )
     again = resolve(
         "USER_ACCEPTANCE",
         "USER_ACCEPTED",
-        ResolutionContext(planning_entered=True, experiment_started=True),
-        mode="REVALIDATED",
+        ResolutionContext(
+            planning_entered=True, experiment_started=True, user_acceptance_mode="REVALIDATED"
+        ),
     )
     assert first.rule.id == "R13"
     assert again.rule.id == "R14"
@@ -337,47 +495,98 @@ def test_a_target_outside_the_rules_own_targets_is_refused() -> None:
         )
 
 
-def test_named_rows_win_over_described_sets_for_the_same_trigger() -> None:
-    """`03` §7 names `EXECUTION` and `EVIDENCE_COLLECTION` for `STOP_TRIGGERED`.
+def test_a_safe_stop_before_the_first_action_keeps_its_stop_guard() -> None:
+    """Развязка `STOP_TRIGGERED` по решению Кирилла от 7 сентября 2026.
 
-    §8 describes "любое нетерминальное состояние ... до первого действия" for the
-    same trigger. Without the exclusion both rules would admit `EXECUTION`, and
-    the resolver would have to choose — which `17 v0.3` §1.4 forbids.
+    Before the first external action the stop is R33, the only row demanding
+    `G22_STOP_JUSTIFIED` and the record that no `G24_COUNTABLE_EXTERNAL_ACTION`
+    happened. After the first action §7 строка 19 takes over. Choosing R19 in
+    both cases — as a blanket "named row wins" precedence would — silently drops
+    that guard and that record.
     """
-    after_planning = ResolutionContext(planning_entered=True)
-    assert resolve("EXECUTION", "STOP_TRIGGERED", after_planning).rule.id == "R19"
-    assert resolve("EVIDENCE_COLLECTION", "STOP_TRIGGERED", after_planning).rule.id == "R23"
-    assert resolve("DOSSIER_ASSEMBLY", "STOP_TRIGGERED", after_planning).rule.id == "R33"
+    before = ResolutionContext(planning_entered=True, countable_external_action=False)
+    after = ResolutionContext(planning_entered=True, countable_external_action=True)
+
+    stop_before = resolve("EXECUTION", "STOP_TRIGGERED", before)
+    assert stop_before.rule.id == "R33"
+    assert "G22_STOP_JUSTIFIED" in stop_before.rule.guard_ids
+    assert "G24_COUNTABLE_EXTERNAL_ACTION" in stop_before.rule.required_records
+
+    assert resolve("EXECUTION", "STOP_TRIGGERED", after).rule.id == "R19"
+
+    # `EVIDENCE_COLLECTION` keeps its own row in both cases, stop guard included.
+    for context in (before, after):
+        evidence = resolve("EVIDENCE_COLLECTION", "STOP_TRIGGERED", context)
+        assert evidence.rule.id == "R23"
+        assert "G22_STOP_JUSTIFIED" in evidence.rule.guard_ids
+
+    # The other non-terminal states after Planning remain R33's.
+    assert resolve("DOSSIER_ASSEMBLY", "STOP_TRIGGERED", before).rule.id == "R33"
+    assert resolve("REVIEW_CONDITION_HANDLING", "STOP_TRIGGERED", before).rule.id == "R33"
 
 
-def test_resolution_is_deterministic_for_every_key_except_the_known_defect() -> None:
-    """Exhaustive: one rule or a refusal for every (state, mode, trigger, context).
+def test_the_other_triggers_of_r19_are_not_touched_by_that_split() -> None:
+    """Only `STOP_TRIGGERED` carries the extra qualification on §7 строка 19."""
+    before = ResolutionContext(planning_entered=True, countable_external_action=False)
+    for trigger_id in ("SUCCESS_TRIGGERED", "REVIEW_TRIGGERED", "EXPERIMENT_DEADLINE_REACHED"):
+        assert resolve("EXECUTION", trigger_id, before).rule.id == "R19"
 
-    The three keys listed here are the open specification defect recorded in the
-    task report: `03 v2.1` writes the administrative dismissal of a pre-Planning
-    entry three times (§7 строки 3, 5, 7; §8 строка 5; §10.1 строка 5), and the
-    rows are not distinguishable from one another. Until that is resolved by
-    Кирилл the resolver refuses, and this test holds the refusal in place so the
-    defect cannot be forgotten or quietly papered over with a precedence rule.
+
+def test_preparation_timers_stop_at_the_first_user_acceptance() -> None:
+    """`03 v2.1` §10.1: the budget runs to the first `USER_ACCEPTANCE`, not beyond.
+
+    `REWORK_REQUIRED` is reachable both before that acceptance and long after it
+    — a return from `USER_RETURNED`, for instance — so the state alone cannot
+    tell the two apart and the fact is read from the ledger.
     """
-    known_defect = {
-        ("INTAKE", None, "PRE_EXPERIMENT_DISMISSED"),
-        ("CLARIFICATION", None, "PRE_EXPERIMENT_DISMISSED"),
-        ("FACT_UNKNOWN_MAPPING", None, "PRE_EXPERIMENT_DISMISSED"),
-    }
+    preparing = ResolutionContext(first_user_acceptance_entered=False)
+    after_acceptance = ResolutionContext(
+        planning_entered=True, first_user_acceptance_entered=True, experiment_started=True
+    )
+    assert resolve("REWORK_REQUIRED", "PREPARATION_BUDGET_CHECK", preparing).rule.id == "R65"
+    assert resolve("REWORK_REQUIRED", "PREPARATION_LIMIT_REACHED", preparing).rule.id == "R66"
+
+    for trigger_id in ("PREPARATION_BUDGET_CHECK", "PREPARATION_LIMIT_REACHED"):
+        with pytest.raises(NoRuleApplies):
+            resolve("REWORK_REQUIRED", trigger_id, after_acceptance)
+        with pytest.raises(NoRuleApplies):
+            resolve("REVALIDATION_REQUIRED", trigger_id, after_acceptance)
+
+
+def test_resolution_is_deterministic_for_every_key() -> None:
+    """Exhaustive: one rule or a refusal for every (state, trigger, context).
+
+    Every combination of the authoritative flags, of the three return states and
+    of the four `USER_ACCEPTANCE` mode values is checked against every state and
+    every trigger of the registry. Nothing is sampled: determinism is a claim
+    about all reachable contexts.
+    """
     ambiguous = set()
-    for state, mode, trigger_id in _keys():
+    for state, trigger_id in _keys():
+        base = [
+            rule
+            for rule in RULE_CATALOG
+            if trigger_id in rule.triggers
+            and state in rule.source_states
+            and state not in rule.excluded_states
+        ]
+        if len(base) < 2:
+            continue  # one rule or none: no context can make it ambiguous
         for context in CONTEXTS:
-            found = candidates(state, trigger_id, context, mode=mode)
+            found = candidates(state, trigger_id, context)
             if len(found) > 1:
-                ambiguous.add((state, mode, trigger_id))
+                ambiguous.add((state, trigger_id, tuple(rule.id for rule in found)))
                 break
-    assert ambiguous == known_defect
+    assert ambiguous == set()
 
 
-def test_the_known_defect_fails_closed() -> None:
-    with pytest.raises(AmbiguousRule) as raised:
-        resolve("INTAKE", "PRE_EXPERIMENT_DISMISSED", ResolutionContext())
+def test_an_ambiguous_input_would_still_fail_closed() -> None:
+    """The refusal path stays exercised even though no live input reaches it."""
+    withdrawn = RULES_BY_ID["R32"]
+    duplicate = replace(withdrawn, withdrawn="")
+    with patch.object(resolver, "RULE_CATALOG", RULE_CATALOG + (duplicate,)):
+        with pytest.raises(AmbiguousRule) as raised:
+            resolve("INTAKE", "PRE_EXPERIMENT_DISMISSED", ResolutionContext())
     assert {rule.id for rule in raised.value.candidates} == {"R03", "R32"}
 
 
@@ -405,10 +614,10 @@ def test_execution_is_reachable_only_through_an_acceptance_or_a_checked_resume()
     assert {rule.id for rule in entering} == {"R13", "R14", "R20", "R45", "R52"}
     for rule in entering:
         if rule.id == "R20":  # `EVIDENCE_COLLECTION` → `EXECUTION` inside a live run
-            assert "G09_ACTION_AUTHORIZED" in rule.guards
+            assert "G09_ACTION_AUTHORIZED" in rule.guard_ids
         elif rule.id == "R52":  # return from a pause to the recorded state
             assert rule.source_states == frozenset({"PAUSED_USER"})
-            assert "G14_FRESHNESS_CHECKED" in rule.guards
+            assert "G14_FRESHNESS_CHECKED" in rule.guard_ids
         else:
             assert "USER_ACCEPTANCE" in rule.source_states
 
@@ -427,7 +636,7 @@ def test_terminal_states_are_reachable_only_from_decision_update() -> None:
     rejecting = [rule for rule in RULE_CATALOG if "REJECTED_BEFORE_EXECUTION" in rule.targets]
     assert [rule.id for rule in rejecting] == ["R15"]
     assert rejecting[0].modes == frozenset({"INITIAL"})
-    assert "G25_INITIAL_REJECTION_ONLY" in rejecting[0].guards
+    assert "G25_INITIAL_REJECTION_ONLY" in rejecting[0].guard_ids
 
 
 def test_closed_counted_requires_the_counted_discriminator() -> None:
@@ -464,7 +673,7 @@ def test_an_administrative_disposition_never_names_a_target_state() -> None:
     for rule in RULE_CATALOG:
         if rule.outcome_kind is OutcomeKind.ADMINISTRATIVE_DISPOSITION:
             assert not rule.targets
-            assert "G27_PRE_EXPERIMENT_DISMISSIBLE" in rule.guards
+            assert "G27_PRE_EXPERIMENT_DISMISSIBLE" in rule.guard_ids
 
 
 def test_active_states_cover_the_wait_rules_of_03_9() -> None:

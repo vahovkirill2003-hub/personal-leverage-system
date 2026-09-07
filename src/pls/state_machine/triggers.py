@@ -5,23 +5,37 @@ unknown identifier is refused before any state is read, so an unrecognised input
 can never reach a guard, a lock, or a write.
 
 The registry is derived from `03 v2.1` §4 and adds no product event. It holds
-65 identifiers:
+64 identifiers:
 
     52 events of the `03 v2.1` §4 catalogue
    − 5 journal-only events, which start no rule (`03 v2.1` §4)
+   − 1 companion event, which is written with a rule but starts none
    + 1 for splitting `DECISION_DEFERRED` by the side that is waited on
    + 17 technical identifiers for rules whose `03` "Событие" column is prose
-   = 65
+   = 64
 
-The five journal-only events are recorded in the ledger as observed facts and
-are deliberately *not* inputs of `execute_trigger`; their consequences arrive
-through other rules. They are listed here so that the exclusion is checkable
-rather than implied by absence.
+Two classes of `03` §4 event are deliberately *not* inputs of `execute_trigger`,
+and both are listed here so the exclusion is checkable rather than implied by
+absence:
+
+**Journal-only** (5) — recorded in the ledger as observed facts; their
+consequences arrive through other rules (`03 v2.1` §4).
+
+**Companion** (1) — `EXPERIMENT_STARTED`. `03 v2.1` §7 строка 13 and §10.3 write
+it together with `USER_ACCEPTED`, atomically, as the act that fixes
+`experiment_started_at`. It starts no rule of its own: R13 is started by
+`USER_ACCEPTED`. Admitting it as an input would offer a second way to reach the
+same rule and, worse, a way to claim a start without the acceptance that
+justifies it.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
+
+#: The one `03 v2.1` §4 event written together with a rule's transition rather
+#: than starting one: it is an output of R13, never an input.
+COMPANION_EVENTS = ("EXPERIMENT_STARTED",)
 
 #: The five `03 v2.1` §4 events that start no rule.
 JOURNAL_ONLY_EVENTS = (
@@ -112,83 +126,72 @@ class Trigger:
     `kind` records where the identifier comes from — "product" for an event of
     the §4 catalogue, "product_split" for the two halves of `DECISION_DEFERRED`,
     "technical" for a rule whose `03` "Событие" column is prose.
+
+    Which rules a trigger can start is not restated here: it is derived from the
+    catalogue as `rules.TRIGGER_RULE_INDEX`, so the registry and the catalogue
+    cannot drift apart.
     """
 
     id: str
     product_event: str
     kind: str
-    rule_ids: tuple[str, ...]
     note: str = ""
 
 
-def _product(identifier: str, *rule_ids: str) -> Trigger:
-    return Trigger(id=identifier, product_event=identifier, kind="product", rule_ids=rule_ids)
+def _product(identifier: str) -> Trigger:
+    return Trigger(id=identifier, product_event=identifier, kind="product")
 
 
-def _split(identifier: str, event: str, *rule_ids: str) -> Trigger:
+def _split(identifier: str, event: str) -> Trigger:
     return Trigger(
         id=identifier,
         product_event=event,
         kind="product_split",
-        rule_ids=rule_ids,
         note="`03 v2.1` §9 splits DECISION_DEFERRED by the side that is waited on",
     )
 
 
-def _technical(identifier: str, event: str, rule_id: str, prose: str) -> Trigger:
-    return Trigger(
-        id=identifier, product_event=event, kind="technical", rule_ids=(rule_id,), note=prose
-    )
+def _technical(identifier: str, prose: str) -> Trigger:
+    return Trigger(id=identifier, product_event="", kind="technical", note=prose)
 
 
 #: The 17 technical identifiers for rules whose `03` "Событие" column is prose
-#: (`17 v0.3` §1.4 table). Each is bound to exactly one rule.
+#: (`17 v0.3` §1.4 table). Each starts exactly one rule of the catalogue.
 _TECHNICAL: tuple[Trigger, ...] = (
-    _technical("TR_ACTION_WITHIN_PACKAGE", "", "R28", "Действие внутри бесплатного пакета"),
+    _technical("TR_ACTION_WITHIN_PACKAGE", "Действие внутри бесплатного пакета"),
     _technical(
         "TR_ACTION_OUTSIDE_PACKAGE_AUTHORIZED",
-        "",
-        "R29",
         "Действие вне пакета, но без материального изменения",
     ),
-    _technical("TR_REWORK_ROUTED", "", "R38", "Дефект маршрутизирован"),
-    _technical("TR_REVALIDATION_ROUTED", "", "R40", "Изменение маршрутизировано"),
+    _technical("TR_REWORK_ROUTED", "Дефект маршрутизирован"),
+    _technical("TR_REVALIDATION_ROUTED", "Изменение маршрутизировано"),
     _technical(
-        "TR_ESCALATION_RESOLUTION_CHOSEN",
-        "",
-        "R41",
-        "Кирилл выбирает исправление/сужение/данные/ресурс",
+        "TR_ESCALATION_RESOLUTION_CHOSEN", "Кирилл выбирает исправление/сужение/данные/ресурс"
     ),
-    _technical("TR_ESCALATION_CLOSURE_CHOSEN", "", "R43", "Кирилл выбирает Closure"),
-    _technical("TR_REVIEW_CONTINUE_UNCHANGED", "", "R44", "Продолжить без материального изменения"),
-    _technical("TR_REVIEW_REPLAN_MATERIAL", "", "R46", "Материально перепланировать"),
-    _technical("TR_REVIEW_CLOSE_STOP_OR_INCONCLUSIVE", "", "R47", "Закрыть stop/inconclusive"),
+    _technical("TR_ESCALATION_CLOSURE_CHOSEN", "Кирилл выбирает Closure"),
+    _technical("TR_REVIEW_CONTINUE_UNCHANGED", "Продолжить без материального изменения"),
+    _technical("TR_REVIEW_REPLAN_MATERIAL", "Материально перепланировать"),
+    _technical("TR_REVIEW_CLOSE_STOP_OR_INCONCLUSIVE", "Закрыть stop/inconclusive"),
     _technical(
-        "TR_UNRECORDED_EVIDENCE_FOUND",
-        "",
-        "R48",
-        "Найдено незарегистрированное доступное свидетельство",
+        "TR_UNRECORDED_EVIDENCE_FOUND", "Найдено незарегистрированное доступное свидетельство"
     ),
-    _technical("TR_USER_RESPONSE_RECEIVED", "", "R52", "Ответ получен"),
-    _technical("TR_DEFERRED_CONDITION_MET", "", "R61", "Условие наступило"),
+    _technical("TR_USER_RESPONSE_RECEIVED", "Ответ получен"),
+    _technical("TR_DEFERRED_CONDITION_MET", "Условие наступило"),
+    _technical("TR_SCOPE_NARROWED_OR_DATA_ADDED", "Scope сужен или получены новые данные"),
+    _technical("TR_USER_CLOSES_CASE", "Кирилл закрывает кейс"),
+    _technical("TR_WORKLOAD_LIMIT_NOT_EXTENDED", "Кирилл не расширяет лимит"),
+    _technical("TR_WORKLOAD_EXCESS_APPROVED", "Кирилл одобряет превышение"),
     _technical(
-        "TR_SCOPE_NARROWED_OR_DATA_ADDED", "", "R68", "Scope сужен или получены новые данные"
-    ),
-    _technical("TR_USER_CLOSES_CASE", "", "R70", "Кирилл закрывает кейс"),
-    _technical("TR_WORKLOAD_LIMIT_NOT_EXTENDED", "", "R72", "Кирилл не расширяет лимит"),
-    _technical("TR_WORKLOAD_EXCESS_APPROVED", "", "R73", "Кирилл одобряет превышение"),
-    _technical(
-        "TR_LATE_RESPONSE_REQUIRES_NEW_CASE",
-        "",
-        "R78",
-        "Поздний ответ требует нового решения или действия",
+        "TR_LATE_RESPONSE_REQUIRES_NEW_CASE", "Поздний ответ требует нового решения или действия"
     ),
 )
 
 _PRODUCT_TRIGGERS: tuple[Trigger, ...] = tuple(
     _product(event)
     for event in PRODUCT_EVENTS
-    if event not in JOURNAL_ONLY_EVENTS and event != "DECISION_DEFERRED"
+    if event not in JOURNAL_ONLY_EVENTS
+    and event not in COMPANION_EVENTS
+    and event != "DECISION_DEFERRED"
 ) + (
     _split("DECISION_DEFERRED_BY_USER", "DECISION_DEFERRED"),
     _split("DECISION_DEFERRED_BY_EXTERNAL", "DECISION_DEFERRED"),
@@ -211,5 +214,5 @@ def trigger(identifier: str) -> Trigger:
         return TRIGGERS[identifier]
     except KeyError:
         raise UnknownTrigger(
-            f"{identifier!r} is not one of the {len(TRIGGERS)} triggers of `17 v0.3` §1.4"
+            f"{identifier!r} is not one of the {len(TRIGGERS)} triggers of `17` §1.4"
         ) from None

@@ -1,10 +1,14 @@
 """Rule resolver — one rule per input or none at all (`17 v0.3` §1.4).
 
-The resolver answers a single question: given the case's current state, its
-`USER_ACCEPTANCE` mode, a trigger from the closed registry, and the authoritative
-context of the case, which rule of `03 v2.1` applies? It returns exactly one
-rule or refuses. Zero candidates and more than one candidate are both refusals
-without partial effect — never a default, never the first match.
+The resolver answers a single question: given the case's current state, a
+trigger from the closed registry, and the authoritative context of the case,
+which rule of `03 v2.1` applies? It returns exactly one rule or refuses. Zero
+candidates and more than one candidate are both refusals without partial effect
+— never a default, never the first match.
+
+The `USER_ACCEPTANCE` mode is part of that context and reaches the resolver only
+through it. Taking it as a separate argument as well would give one fact two
+sources — the case's and the caller's — with nothing saying which wins.
 
 Order of refusal matters. An identifier outside the registry is rejected before
 any state is read (`17 v0.3` §1.4): an unknown input is not a failed command
@@ -22,7 +26,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from pls.state_machine import TransitionRejected
-from pls.state_machine.rules import RULE_CATALOG, ResolutionContext, Rule
+from pls.state_machine.context import ResolutionContext
+from pls.state_machine.rules import RULE_CATALOG, Rule
 from pls.state_machine.triggers import UnknownTrigger, trigger
 
 
@@ -62,8 +67,6 @@ def candidates(
     state: str | None,
     trigger_id: str,
     context: ResolutionContext,
-    *,
-    mode: str | None = None,
 ) -> tuple[Rule, ...]:
     """Every rule admitting this input, in catalogue order.
 
@@ -73,17 +76,15 @@ def candidates(
     trigger(trigger_id)  # membership of the closed type, before any state is read
     found = []
     for rule in RULE_CATALOG:
-        if trigger_id not in rule.triggers:
-            continue
         if state is None:
             if not rule.creates_case or rule.source_states:
                 continue
         else:
             if state not in rule.source_states or state in rule.excluded_states:
                 continue
-            if rule.modes and mode not in rule.modes:
+            if rule.modes and context.user_acceptance_mode not in rule.modes:
                 continue
-        if not rule.qualifier(context):
+        if not rule.applies(trigger_id, context):
             continue
         found.append(rule)
     return tuple(found)
@@ -93,15 +94,13 @@ def resolve(
     state: str | None,
     trigger_id: str,
     context: ResolutionContext,
-    *,
-    mode: str | None = None,
 ) -> Resolution:
     """Resolve one rule, or refuse.
 
     `state` is None only for the genesis of a case (`17 v0.3` §3.7), which has no
     source state to match against.
     """
-    found = candidates(state, trigger_id, context, mode=mode)
+    found = candidates(state, trigger_id, context)
     if not found:
         raise NoRuleApplies(
             f"no rule of `03 v2.1` covers state {state!r} with trigger {trigger_id!r}"
