@@ -899,9 +899,15 @@ def test_a_case_repaired_between_scan_and_hold_is_not_held(
     with the re-check deleted.
 
     So the repair is committed from inside the primary scan, by wrapping the
-    function `scan_and_hold` uses for it. Only the monitor's own name is
-    patched: `hold` imported `scan` separately, so the check running under the
-    lock is the real one.
+    function `scan_and_hold` uses for it.
+
+    The re-check under the lock goes through the same wrapper — `current_divergence`
+    lives in `invariant_monitor` and resolves `scan` from its module globals, so
+    patching that name reaches both calls. What keeps the re-check honest is the
+    wrapper itself: it delegates to `real_scan` every time and performs the
+    intervention once, so the second call reports the repaired state exactly as
+    the unpatched function would. (`hold` imports `scan` separately, but that
+    copy serves the exit gate, not this precondition.)
     """
     monitor = psycopg.connect(migrated_database)
     worker = psycopg.connect(migrated_database)
