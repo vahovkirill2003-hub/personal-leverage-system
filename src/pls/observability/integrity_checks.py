@@ -57,23 +57,29 @@ def check_projection_against_ledger(
 ) -> list[Divergence]:
     """`case` against its last `state_transition` — version and state (`14` §10.2).
 
-    A case with no transitions at all is not a divergence: it has not been
-    created through the genesis transition yet, and inventing a finding for it
-    would be the monitor asserting more than it read.
+    A case with **no** transitions at all is a divergence, not an exemption.
+    The creation protocol `17 v0.3` §3.7 шаг 4 writes the `case` row, its
+    `CASE_SUBMITTED` event and the genesis transition in one atomic commit, so a
+    stored case without any ledger row cannot be a case midway through
+    creation — it is a case whose ledger was lost. Treating it as clean was the
+    more dangerous reading: the join simply dropped it, the monitor never
+    reported it, and a hold on such a case could be lifted after a single
+    `RegisterDefect`, because the exit gate re-runs this very check.
     """
     clause, params = _scope(case_id)
     cursor.execute(
         f"""
         SELECT c.id, c.current_state, c.case_version, t.to_state, t.case_version_after
         FROM case_record c
-        JOIN LATERAL (
+        LEFT JOIN LATERAL (
           SELECT to_state, case_version_after
           FROM state_transition
           WHERE case_id = c.id
           ORDER BY case_version_after DESC
           LIMIT 1
         ) t ON true
-        WHERE (c.current_state IS DISTINCT FROM t.to_state
+        WHERE (t.case_version_after IS NULL
+               OR c.current_state IS DISTINCT FROM t.to_state
                OR c.case_version IS DISTINCT FROM t.case_version_after){clause}
         """,
         params,
@@ -82,7 +88,12 @@ def check_projection_against_ledger(
         Divergence(
             case_id=row[0],
             code=DivergenceCode.PROJECTION_VS_LEDGER,
-            detail=f"projection {row[1]}@{row[2]} disagrees with ledger {row[3]}@{row[4]}",
+            detail=(
+                f"projection {row[1]}@{row[2]} has no ledger transitions at all; "
+                "the genesis transition of `17 v0.3` §3.7 is missing, so the ledger is lost"
+                if row[4] is None
+                else f"projection {row[1]}@{row[2]} disagrees with ledger {row[3]}@{row[4]}"
+            ),
         )
         for row in cursor.fetchall()
     ]

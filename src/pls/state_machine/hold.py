@@ -25,7 +25,7 @@ import psycopg
 
 from pls.event_ledger import EventRecord, append_event
 from pls.ids import uuid7
-from pls.observability.integrity_checks import DivergenceCode, scan
+from pls.observability.integrity_checks import Divergence, DivergenceCode, scan
 from pls.state_machine import (
     STATUS_STATES,
     TERMINAL_STATES,
@@ -36,10 +36,17 @@ from pls.state_machine import (
     load_case_facts,
 )
 
-#: A precondition evaluated inside the hold transaction, after the row lock.
-#: It returns True when the command should proceed. The monitor uses it to
-#: re-verify the divergence it found in an earlier, unlocked read.
-Precondition = Callable[[psycopg.Cursor, CaseFacts], bool]
+#: Re-establishes the reason for a hold inside its own transaction, after the
+#: row lock. It returns the divergence to cite, or None when there is no longer
+#: one and the hold must not be placed.
+#:
+#: It returns the divergence rather than a boolean on purpose. An unlocked scan
+#: and the write that follows it can straddle another writer: the case may end
+#: up diverging for a *different* reason than the one first seen, and a hold
+#: that cited the stale code and facts would be correct to exist and wrong
+#: about why — the worst kind of record to hand an operator opening a
+#: diagnostic view.
+ReasonUnderLock = Callable[[psycopg.Cursor, CaseFacts], Divergence | None]
 
 
 class HoldRejected(TransitionRejected):
@@ -93,12 +100,18 @@ class LedgerBehindProjection(HoldRejected):
 
 @dataclass(frozen=True)
 class HoldOutcome:
-    """What a committed hold command produced."""
+    """What a committed hold command produced.
+
+    `divergence` carries the reason actually recorded — for an automatic hold
+    that is the one re-established under the lock, not the one an earlier scan
+    reported.
+    """
 
     case_id: UUID
     event_id: UUID
     case_version: int
     notification_id: str
+    divergence: Divergence | None = None
 
 
 def _informational(case_id: UUID, event_id: UUID, kind: str) -> OutboxIntent:
@@ -139,32 +152,41 @@ def enter_diagnostic_hold(
     connection: psycopg.Connection,
     case_id: UUID,
     *,
-    reason: str,
+    reason: str = "",
     actor_type: str = "system",
     actor_id: str | None = None,
     divergence_code: DivergenceCode | None = None,
-    precondition: Precondition | None = None,
+    reason_under_lock: ReasonUnderLock | None = None,
 ) -> HoldOutcome:
     """Put a case under diagnostic hold (`17 v0.3` §5, command `EnterDiagnosticHold`).
 
-    `reason` is mandatory and becomes the payload of the event whose id is
+    A reason is mandatory and becomes the payload of the event whose id is
     stored in `case_record.reason_event_id`: the specification requires the hold
     to record *what* divergence was found, so a hold without a reason cannot be
-    expressed here at all.
+    expressed here at all. It arrives one of two ways.
 
-    An automatic entry must additionally name a `divergence_code` from the
-    closed set of `14` §10.2. A human admin may enter a hold for a reason the
-    monitor cannot compute, and passes none.
+    An admin passes `reason` directly, for a divergence the monitor cannot
+    compute; an automatic entry must additionally cite a `divergence_code` from
+    the closed set of `14` §10.2.
 
-    `precondition` is evaluated after the row lock is taken, inside the same
-    transaction that writes the hold. An automatic caller reads its divergence
-    without a lock and must re-establish it here: otherwise a writer committing
-    in between leaves the case healthy and held, blocked on a stale reading.
+    An automatic caller instead passes `reason_under_lock`, which re-establishes
+    the divergence after the row lock, inside the transaction that writes the
+    hold, and **supplies the reason that is recorded**. Between an unlocked scan
+    and this write another writer may have repaired the case — or broken it
+    differently — so a reason carried in from the earlier read could describe a
+    divergence that no longer exists. Passing it makes `reason` and
+    `divergence_code` unnecessary and forbidden.
     """
-    if not reason.strip():
-        raise HoldRejected("reason must not be empty")
-    if actor_type == "system" and divergence_code is None:
-        raise HoldRejected("an automatic hold must cite a divergence code from `14` §10.2")
+    if reason_under_lock is not None:
+        if reason or divergence_code is not None:
+            raise HoldRejected(
+                "reason_under_lock supplies the reason; do not pass a stale one alongside it"
+            )
+    else:
+        if not reason.strip():
+            raise HoldRejected("reason must not be empty")
+        if actor_type == "system" and divergence_code is None:
+            raise HoldRejected("an automatic hold must cite a divergence code from `14` §10.2")
 
     with connection.transaction():
         with connection.cursor() as cursor:
@@ -172,12 +194,18 @@ def enter_diagnostic_hold(
             if facts.diagnostic_hold:
                 raise HoldAlreadyActive(f"case {case_id} is already under diagnostic hold")
 
-            if precondition is not None and not precondition(cursor, facts):
-                raise DivergenceResolved(
-                    f"case {case_id} no longer diverges; the hold is not placed"
-                )
+            divergence: Divergence | None = None
+            if reason_under_lock is not None:
+                divergence = reason_under_lock(cursor, facts)
+                if divergence is None:
+                    raise DivergenceResolved(
+                        f"case {case_id} no longer diverges; the hold is not placed"
+                    )
+                code, detail = divergence.code, divergence.detail
+            else:
+                code, detail = divergence_code, reason
 
-            payload = reason if divergence_code is None else f"{divergence_code}: {reason}"
+            payload = detail if code is None else f"{code}: {detail}"
             event_id = append_event(
                 cursor,
                 EventRecord(
@@ -198,7 +226,9 @@ def enter_diagnostic_hold(
             intent = _informational(case_id, event_id, "entered")
             _append_outbox(cursor, case_id, event_id, intent)
 
-    return HoldOutcome(case_id, event_id, facts.case_version, intent.logical_notification_id)
+    return HoldOutcome(
+        case_id, event_id, facts.case_version, intent.logical_notification_id, divergence
+    )
 
 
 RECOVERY_EVENT_TYPES = (
@@ -547,7 +577,7 @@ __all__ = [
     "LedgerBehindProjection",
     "NothingCompensated",
     "ObjectLoader",
-    "Precondition",
+    "ReasonUnderLock",
     "ReloadOutcome",
     "enter_diagnostic_hold",
     "exit_diagnostic_hold",

@@ -80,7 +80,19 @@ def db(migrated_database: str) -> psycopg.Connection:
 
 
 def seed_case(connection: psycopg.Connection, *, state: str = "EXECUTION", terminal: bool = False):
-    """One synthetic case past genesis; terminal cases carry their lock."""
+    """One synthetic case with a ledger that agrees with it.
+
+    The creation protocol `17 v0.3` §3.7 шаг 4 writes the case row and its
+    genesis transition in one commit, so a case without a ledger is a lost
+    ledger rather than a case midway through creation — and the monitor now says
+    so. A fixture that skipped the ledger would therefore describe a divergent
+    case and would fail the exit gate for a reason unrelated to what it tests.
+
+    The seeded ledger is genesis (0 -> 1, INTAKE) followed by one transition to
+    the requested state, so every seeded case stands at version 2.
+    """
+    target = "CLOSED_COUNTED" if terminal else state
+    assert target != "INTAKE", "seed_case builds a ledger that leaves INTAKE"
     case_id = uuid7()
     with connection.cursor() as cursor:
         if terminal:
@@ -89,20 +101,54 @@ def seed_case(connection: psycopg.Connection, *, state: str = "EXECUTION", termi
                 INSERT INTO case_record
                   (id, current_state, current_status, case_version, depth_level, timezone,
                    terminal_locked_at)
-                VALUES (%s, 'CLOSED_COUNTED', 'CLOSED_COUNTED', 1, 'std', 'UTC', now())
+                VALUES (%s, %s, %s, 2, 'std', 'UTC', now())
                 """,
-                (case_id,),
+                (case_id, target, target),
             )
         else:
             cursor.execute(
                 """
                 INSERT INTO case_record (id, current_state, case_version, depth_level, timezone)
-                VALUES (%s, %s, 1, 'std', 'UTC')
+                VALUES (%s, %s, 2, 'std', 'UTC')
                 """,
-                (case_id, state),
+                (case_id, target),
             )
+        genesis_event = append_event(
+            cursor,
+            EventRecord(type="CASE_SUBMITTED", actor_type="user", case_id=case_id),
+        )
+        append_state_transition(
+            cursor,
+            StateTransitionRecord(
+                case_id=case_id,
+                event_id=genesis_event,
+                from_state=None,
+                to_state="INTAKE",
+                guard_results_ref="[]",
+                case_version_before=0,
+                case_version_after=1,
+            ),
+        )
+        entry_event = append_event(
+            cursor, EventRecord(type="SYNTHETIC_SEED", actor_type="system", case_id=case_id)
+        )
+        append_state_transition(
+            cursor,
+            StateTransitionRecord(
+                case_id=case_id,
+                event_id=entry_event,
+                from_state="INTAKE",
+                to_state=target,
+                guard_results_ref="[]",
+                case_version_before=1,
+                case_version_after=2,
+            ),
+        )
     connection.commit()
     return case_id
+
+
+SEEDED_VERSION = 2
 
 
 def version_of(connection: psycopg.Connection, case_id: UUID) -> int:
@@ -121,7 +167,7 @@ def test_pls075_hold_only_update_of_a_non_terminal_case_keeps_the_version(
     with db.cursor() as cursor:
         cursor.execute("UPDATE case_record SET diagnostic_hold = true WHERE id = %s", (case_id,))
     db.commit()
-    assert version_of(db, case_id) == 1
+    assert version_of(db, case_id) == SEEDED_VERSION
 
 
 def test_pls075_hold_only_update_of_a_terminal_case_keeps_the_version(
@@ -132,7 +178,7 @@ def test_pls075_hold_only_update_of_a_terminal_case_keeps_the_version(
     with db.cursor() as cursor:
         cursor.execute("UPDATE case_record SET diagnostic_hold = true WHERE id = %s", (case_id,))
     db.commit()
-    assert version_of(db, case_id) == 1
+    assert version_of(db, case_id) == SEEDED_VERSION
 
 
 def test_pls075_terminal_lock_still_refuses_a_state_change(db: psycopg.Connection) -> None:
@@ -184,7 +230,7 @@ def test_pls075_hold_field_plus_a_foreign_field_is_not_the_exception(
             (active,),
         )
     db.rollback()
-    assert version_of(db, active) == 1
+    assert version_of(db, active) == SEEDED_VERSION
 
 
 # --- hold lifecycle ---------------------------------------------------------
@@ -207,7 +253,7 @@ def test_entering_a_hold_requires_a_reason_and_records_its_event(
         facts = load_case_facts(cursor, case_id, lock=False)
     assert facts.diagnostic_hold is True
     assert facts.reason_event_id == outcome.event_id
-    assert facts.case_version == 1, "a hold does not advance the projection"
+    assert facts.case_version == SEEDED_VERSION, "a hold does not advance the projection"
     assert facts.current_status is None, "a hold creates no product status"
 
     with db.cursor() as cursor:
@@ -234,7 +280,7 @@ def test_entry_and_exit_both_emit_informational_notifications(
     register_defect(
         db,
         case_id,
-        expected_case_version=1,
+        expected_case_version=SEEDED_VERSION,
         defect_class="NOTE",
         criterion="synthetic",
         rationale="synthetic",
@@ -253,7 +299,7 @@ def test_entry_and_exit_both_emit_informational_notifications(
         facts = load_case_facts(cursor, case_id, lock=False)
     assert facts.diagnostic_hold is False
     assert facts.reason_event_id is None
-    assert facts.case_version == 1
+    assert facts.case_version == SEEDED_VERSION
 
 
 def test_double_entry_and_exit_without_a_hold_are_refused(db: psycopg.Connection) -> None:
@@ -273,7 +319,7 @@ def test_a_hold_blocks_transitions_and_the_exit_releases_them(
 
     blocked = TransitionCommand(
         case_id=case_id,
-        expected_case_version=1,
+        expected_case_version=SEEDED_VERSION,
         event_type="SYNTHETIC_TRANSITION",
         actor_type="system",
         to_state="EVIDENCE_COLLECTION",
@@ -284,14 +330,14 @@ def test_a_hold_blocks_transitions_and_the_exit_releases_them(
     register_defect(
         db,
         case_id,
-        expected_case_version=1,
+        expected_case_version=SEEDED_VERSION,
         defect_class="NOTE",
         criterion="synthetic",
         rationale="synthetic",
     )
     exit_diagnostic_hold(db, case_id, resolution="synthetic resolution")
     outcome = apply_transition(db, blocked)
-    assert outcome.case_version_after == 2
+    assert outcome.case_version_after == SEEDED_VERSION + 1
 
 
 # --- recovery contour (`17 v0.3` §3.9) --------------------------------------
@@ -326,14 +372,14 @@ def commit_transition(connection: psycopg.Connection, case_id: UUID, to_state: s
 def test_recovery_commands_are_refused_outside_a_hold(db: psycopg.Connection) -> None:
     """`17 v0.3` §3.9 шаг 3: outside a hold there is nothing to compensate."""
     case_id = seed_case(db)
-    commit_transition(db, case_id, "EVIDENCE_COLLECTION", 1)
+    commit_transition(db, case_id, "EVIDENCE_COLLECTION", SEEDED_VERSION)
     with pytest.raises(HoldNotActive):
-        recompute_projection(db, case_id, expected_case_version=1)
+        recompute_projection(db, case_id, expected_case_version=SEEDED_VERSION)
     with pytest.raises(HoldNotActive):
         register_defect(
             db,
             case_id,
-            expected_case_version=1,
+            expected_case_version=SEEDED_VERSION,
             defect_class="NOTE",
             criterion="synthetic",
             rationale="synthetic",
@@ -342,7 +388,7 @@ def test_recovery_commands_are_refused_outside_a_hold(db: psycopg.Connection) ->
 
 def test_recompute_brings_the_projection_up_to_the_ledger(db: psycopg.Connection) -> None:
     case_id = seed_case(db)
-    commit_transition(db, case_id, "EVIDENCE_COLLECTION", 1)
+    commit_transition(db, case_id, "EVIDENCE_COLLECTION", SEEDED_VERSION)
     enter_diagnostic_hold(
         db,
         case_id,
@@ -350,7 +396,12 @@ def test_recompute_brings_the_projection_up_to_the_ledger(db: psycopg.Connection
         divergence_code=DivergenceCode.PROJECTION_VS_LEDGER,
     )
 
-    outcome = recompute_projection(db, case_id, expected_case_version=1)
+    with db.cursor() as cursor:
+        ledger_before = cursor.execute(
+            "SELECT count(*) FROM state_transition WHERE case_id = %s", (case_id,)
+        ).fetchone()[0]
+
+    outcome = recompute_projection(db, case_id, expected_case_version=SEEDED_VERSION)
 
     with db.cursor() as cursor:
         facts = load_case_facts(cursor, case_id, lock=False)
@@ -361,9 +412,9 @@ def test_recompute_brings_the_projection_up_to_the_ledger(db: psycopg.Connection
             "SELECT type, causation_id FROM event WHERE id = %s", (outcome.event_id,)
         ).fetchone()
     assert facts.current_state == "EVIDENCE_COLLECTION"
-    assert facts.case_version == 2
+    assert facts.case_version == SEEDED_VERSION + 1
     assert facts.diagnostic_hold is True, "recompute does not lift the hold"
-    assert ledger == 1, "the ledger is the source and is never written by recovery"
+    assert ledger == ledger_before, "the ledger is the source and is never written by recovery"
     assert trace[0] == "PROJECTION_RECOMPUTED"
     assert trace[1] is not None, "the trace points at the reason event"
 
@@ -380,8 +431,8 @@ def test_recompute_refuses_when_the_ledger_is_behind_the_projection(
         divergence_code=DivergenceCode.PROJECTION_VS_LEDGER,
     )
     with pytest.raises(LedgerBehindProjection):
-        recompute_projection(db, case_id, expected_case_version=1)
-    assert version_of(db, case_id) == 1
+        recompute_projection(db, case_id, expected_case_version=SEEDED_VERSION)
+    assert version_of(db, case_id) == SEEDED_VERSION
 
 
 def test_register_defect_needs_no_gate_record(db: psycopg.Connection) -> None:
@@ -391,7 +442,7 @@ def test_register_defect_needs_no_gate_record(db: psycopg.Connection) -> None:
     defect_id = register_defect(
         db,
         case_id,
-        expected_case_version=1,
+        expected_case_version=SEEDED_VERSION,
         defect_class="NOTE",
         criterion="synthetic-criterion",
         rationale="synthetic rationale",
@@ -424,13 +475,17 @@ def test_reload_refuses_bytes_that_do_not_match_the_canonical_hash(
     enter_diagnostic_hold(db, case_id, reason="synthetic", actor_type="admin")
 
     outcome = reload_evidence_object(
-        db, case_id, artifact_id, expected_case_version=1, loader=lambda _: payload
+        db, case_id, artifact_id, expected_case_version=SEEDED_VERSION, loader=lambda _: payload
     )
     assert outcome.content_hash == digest
 
     with pytest.raises(HoldRejected):
         reload_evidence_object(
-            db, case_id, artifact_id, expected_case_version=1, loader=lambda _: b"tampered"
+            db,
+            case_id,
+            artifact_id,
+            expected_case_version=SEEDED_VERSION,
+            loader=lambda _: b"tampered",
         )
 
     with db.cursor() as cursor:
@@ -511,7 +566,7 @@ def test_i10_a_hold_does_not_move_time(db: psycopg.Connection) -> None:
     register_defect(
         db,
         case_id,
-        expected_case_version=1,
+        expected_case_version=SEEDED_VERSION,
         defect_class="NOTE",
         criterion="synthetic",
         rationale="synthetic",
@@ -520,7 +575,7 @@ def test_i10_a_hold_does_not_move_time(db: psycopg.Connection) -> None:
     after = snapshot()
 
     assert before == during == after, "the hold moved time"
-    assert version_of(db, case_id) == 1, "the hold advanced the projection"
+    assert version_of(db, case_id) == SEEDED_VERSION, "the hold advanced the projection"
 
     # Overdue timers accumulated during the hold are materialized as events
     # marked `held`, in `due_at` order rather than in the order they were
@@ -578,7 +633,7 @@ def test_t18_monitor_detects_a_projection_divergence_and_holds_the_case(
     db: psycopg.Connection,
 ) -> None:
     case_id = seed_case(db)
-    commit_transition(db, case_id, "EVIDENCE_COLLECTION", 1)
+    commit_transition(db, case_id, "EVIDENCE_COLLECTION", SEEDED_VERSION)
 
     with db.cursor() as cursor:
         found = invariant_monitor.scan(cursor)
@@ -595,10 +650,10 @@ def test_t18_monitor_detects_a_projection_divergence_and_holds_the_case(
         facts = load_case_facts(cursor, case_id, lock=False)
     assert facts.diagnostic_hold is True
     assert facts.reason_event_id is not None
-    assert facts.case_version == 1
+    assert facts.case_version == SEEDED_VERSION
 
     # `21` §4: repair by command, then exit, then the invariant check is clean.
-    recompute_projection(db, case_id, expected_case_version=1)
+    recompute_projection(db, case_id, expected_case_version=SEEDED_VERSION)
     exit_diagnostic_hold(db, case_id, resolution="projection recomputed from ledger")
 
     with db.cursor() as cursor:
@@ -608,7 +663,7 @@ def test_t18_monitor_detects_a_projection_divergence_and_holds_the_case(
 
 def test_t18_an_already_held_case_is_not_held_twice(db: psycopg.Connection) -> None:
     case_id = seed_case(db)
-    commit_transition(db, case_id, "EVIDENCE_COLLECTION", 1)
+    commit_transition(db, case_id, "EVIDENCE_COLLECTION", SEEDED_VERSION)
     first = [d for d in invariant_monitor.scan_and_hold(db) if d.case_id == case_id]
     db.rollback()
     second = [d for d in invariant_monitor.scan_and_hold(db) if d.case_id == case_id]
@@ -638,7 +693,7 @@ def test_recovery_commands_refuse_a_stale_expected_version(db: psycopg.Connectio
     than reinterpreted — and refused without leaving any effect behind.
     """
     case_id = seed_case(db)
-    commit_transition(db, case_id, "EVIDENCE_COLLECTION", 1)
+    commit_transition(db, case_id, "EVIDENCE_COLLECTION", SEEDED_VERSION)
     enter_diagnostic_hold(
         db,
         case_id,
@@ -656,6 +711,24 @@ def test_recovery_commands_refuse_a_stale_expected_version(db: psycopg.Connectio
             ).fetchone()[0]
         return events, defects
 
+    artifact_id = uuid7()
+    payload = b"synthetic-object-bytes-for-the-version-check"
+    with db.cursor() as cursor:
+        cursor.execute(
+            """
+            INSERT INTO artifact
+              (id, object_key, sha256, size, mime, quarantine_status, retention_class)
+            VALUES (%s, %s, %s, %s, 'application/octet-stream', 'clean', 'synthetic')
+            """,
+            (
+                artifact_id,
+                f"synthetic/{artifact_id}",
+                hashlib.sha256(payload).hexdigest(),
+                len(payload),
+            ),
+        )
+    db.commit()
+
     before = effects()
     for call in (
         lambda: recompute_projection(db, case_id, expected_case_version=99),
@@ -667,11 +740,14 @@ def test_recovery_commands_refuse_a_stale_expected_version(db: psycopg.Connectio
             criterion="synthetic",
             rationale="synthetic",
         ),
+        lambda: reload_evidence_object(
+            db, case_id, artifact_id, expected_case_version=99, loader=lambda _: payload
+        ),
     ):
         with pytest.raises(VersionConflict):
             call()
     assert effects() == before, "a refused command left an effect behind"
-    assert version_of(db, case_id) == 1
+    assert version_of(db, case_id) == SEEDED_VERSION
 
 
 def test_exit_refuses_while_the_divergence_still_stands(db: psycopg.Connection) -> None:
@@ -681,7 +757,7 @@ def test_exit_refuses_while_the_divergence_still_stands(db: psycopg.Connection) 
     a projection divergence cannot be lifted after it alone.
     """
     case_id = seed_case(db)
-    commit_transition(db, case_id, "EVIDENCE_COLLECTION", 1)
+    commit_transition(db, case_id, "EVIDENCE_COLLECTION", SEEDED_VERSION)
     enter_diagnostic_hold(
         db,
         case_id,
@@ -691,7 +767,7 @@ def test_exit_refuses_while_the_divergence_still_stands(db: psycopg.Connection) 
     register_defect(
         db,
         case_id,
-        expected_case_version=1,
+        expected_case_version=SEEDED_VERSION,
         defect_class="NOTE",
         criterion="synthetic",
         rationale="cause recorded, nothing repaired",
@@ -703,7 +779,7 @@ def test_exit_refuses_while_the_divergence_still_stands(db: psycopg.Connection) 
     with db.cursor() as cursor:
         assert load_case_facts(cursor, case_id, lock=False).diagnostic_hold is True
 
-    recompute_projection(db, case_id, expected_case_version=1)
+    recompute_projection(db, case_id, expected_case_version=SEEDED_VERSION)
     exit_diagnostic_hold(db, case_id, resolution="projection recomputed")
     with db.cursor() as cursor:
         assert load_case_facts(cursor, case_id, lock=False).diagnostic_hold is False
@@ -730,7 +806,7 @@ def test_an_event_from_a_previous_hold_does_not_open_this_one(
     register_defect(
         db,
         case_id,
-        expected_case_version=1,
+        expected_case_version=SEEDED_VERSION,
         defect_class="NOTE",
         criterion="synthetic",
         rationale="first episode",
@@ -745,14 +821,14 @@ def test_an_event_from_a_previous_hold_does_not_open_this_one(
 def test_the_exit_trace_names_the_correcting_event(db: psycopg.Connection) -> None:
     """§5: "в trace — что исправлено и каким событием" — an id, not prose."""
     case_id = seed_case(db)
-    commit_transition(db, case_id, "EVIDENCE_COLLECTION", 1)
+    commit_transition(db, case_id, "EVIDENCE_COLLECTION", SEEDED_VERSION)
     enter_diagnostic_hold(
         db,
         case_id,
         reason="projection behind ledger",
         divergence_code=DivergenceCode.PROJECTION_VS_LEDGER,
     )
-    recomputed = recompute_projection(db, case_id, expected_case_version=1)
+    recomputed = recompute_projection(db, case_id, expected_case_version=SEEDED_VERSION)
     exited = exit_diagnostic_hold(db, case_id, resolution="projection recomputed")
 
     with db.cursor() as cursor:
@@ -775,7 +851,7 @@ def test_scan_and_hold_commits_the_hold_for_other_connections(
     """
     monitor = psycopg.connect(migrated_database)
     case_id = seed_case(monitor)
-    commit_transition(monitor, case_id, "EVIDENCE_COLLECTION", 1)
+    commit_transition(monitor, case_id, "EVIDENCE_COLLECTION", SEEDED_VERSION)
 
     held = [d for d in invariant_monitor.scan_and_hold(monitor) if d.case_id == case_id]
     assert len(held) == 1
@@ -813,40 +889,127 @@ def test_scan_and_hold_refuses_a_connection_with_work_in_flight(
 
 
 def test_a_case_repaired_between_scan_and_hold_is_not_held(
-    migrated_database: str,
+    migrated_database: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The divergence is re-established under the row lock (review finding 4).
 
-    Between the unlocked scan and the write, a worker may legitimately bring the
-    case back into agreement. Holding it then would block a healthy case on a
-    stale reading.
+    The repair has to land *between* the monitor's unlocked scan and its write,
+    which is the only window the re-check exists for. Repairing before the call
+    would leave the primary scan with nothing to report, and the test would pass
+    with the re-check deleted.
+
+    So the repair is committed from inside the primary scan, by wrapping the
+    function `scan_and_hold` uses for it. Only the monitor's own name is
+    patched: `hold` imported `scan` separately, so the check running under the
+    lock is the real one.
     """
     monitor = psycopg.connect(migrated_database)
     worker = psycopg.connect(migrated_database)
     try:
         case_id = seed_case(monitor)
-        commit_transition(monitor, case_id, "EVIDENCE_COLLECTION", 1)
+        commit_transition(monitor, case_id, "EVIDENCE_COLLECTION", SEEDED_VERSION)
 
-        with monitor.cursor() as cursor:
-            found = [d for d in invariant_monitor.scan(cursor) if d.case_id == case_id]
-        monitor.rollback()
-        assert len(found) == 1
+        real_scan = invariant_monitor.scan
+        repaired: list[bool] = []
 
-        with worker.cursor() as cursor:
-            cursor.execute(
-                "UPDATE case_record SET current_state = 'EVIDENCE_COLLECTION',"
-                " case_version = 2 WHERE id = %s",
-                (case_id,),
-            )
-        worker.commit()
+        def scan_then_repair(cursor, scoped_case_id=None):
+            found = real_scan(cursor, scoped_case_id)
+            if not repaired:
+                with worker.cursor() as worker_cursor:
+                    worker_cursor.execute(
+                        "UPDATE case_record SET current_state = 'EVIDENCE_COLLECTION',"
+                        " case_version = %s WHERE id = %s",
+                        (SEEDED_VERSION + 1, case_id),
+                    )
+                worker.commit()
+                repaired.append(True)
+            return found
 
+        monkeypatch.setattr(invariant_monitor, "scan", scan_then_repair)
         held = [d for d in invariant_monitor.scan_and_hold(monitor) if d.case_id == case_id]
+
+        assert repaired, "the repair never ran; the test proves nothing"
         assert held == [], "a healthy case was held on a stale reading"
         with worker.cursor() as cursor:
             assert load_case_facts(cursor, case_id, lock=False).diagnostic_hold is False
     finally:
         monitor.close()
         worker.close()
+
+
+def test_the_recorded_reason_comes_from_the_locked_recheck(
+    migrated_database: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A hold that is right to exist must also be right about why.
+
+    The case diverges one way when the monitor first looks and another way by
+    the time it writes. The hold is warranted either way — what must not happen
+    is a record citing the divergence that was already gone.
+    """
+    monitor = psycopg.connect(migrated_database)
+    worker = psycopg.connect(migrated_database)
+    try:
+        case_id = seed_case(monitor)
+        commit_transition(monitor, case_id, "EVIDENCE_COLLECTION", SEEDED_VERSION)
+
+        real_scan = invariant_monitor.scan
+        swapped: list[str] = []
+
+        def scan_then_swap_the_divergence(cursor, scoped_case_id=None):
+            found = real_scan(cursor, scoped_case_id)
+            if not swapped:
+                # Repair the version disagreement and introduce a different one:
+                # the projection now agrees with the ledger but points at no
+                # published revision while one exists.
+                with worker.cursor() as worker_cursor:
+                    worker_cursor.execute(
+                        "UPDATE case_record SET current_state = 'EVIDENCE_COLLECTION',"
+                        " case_version = %s WHERE id = %s",
+                        (SEEDED_VERSION + 1, case_id),
+                    )
+                    dossier_id, revision_id = uuid7(), uuid7()
+                    worker_cursor.execute(
+                        "INSERT INTO dossier (id, case_id) VALUES (%s, %s)",
+                        (dossier_id, case_id),
+                    )
+                    worker_cursor.execute(
+                        """
+                        INSERT INTO dossier_revision
+                          (id, dossier_id, revision_number, content_hash, materiality,
+                           published_at)
+                        VALUES (%s, %s, 1, %s, 'material', now())
+                        """,
+                        (revision_id, dossier_id, "a" * 64),
+                    )
+                worker.commit()
+                swapped.append(found[0].detail if found else "")
+            return found
+
+        monkeypatch.setattr(invariant_monitor, "scan", scan_then_swap_the_divergence)
+        held = [d for d in invariant_monitor.scan_and_hold(monitor) if d.case_id == case_id]
+
+        assert swapped, "the swap never ran; the test proves nothing"
+        assert len(held) == 1
+        assert held[0].code is DivergenceCode.REVISION_POINTER, (
+            "the monitor returned the divergence it first saw, not the one it recorded"
+        )
+    finally:
+        monitor.close()
+        worker.close()
+
+    observer = psycopg.connect(migrated_database)
+    try:
+        with observer.cursor() as cursor:
+            facts = load_case_facts(cursor, case_id, lock=False)
+            payload = cursor.execute(
+                "SELECT payload_ref FROM event WHERE id = %s", (facts.reason_event_id,)
+            ).fetchone()[0]
+        assert payload.startswith("REVISION_POINTER"), (
+            f"the hold event cites a stale divergence: {payload}"
+        )
+        assert "disagrees with ledger" not in payload
+    finally:
+        observer.close()
 
 
 def test_recompute_restores_a_terminal_case_consistently(db: psycopg.Connection) -> None:
@@ -871,8 +1034,8 @@ def test_recompute_restores_a_terminal_case_consistently(db: psycopg.Connection)
                 from_state="EXECUTION",
                 to_state="CLOSED_COUNTED",
                 guard_results_ref="[]",
-                case_version_before=1,
-                case_version_after=2,
+                case_version_before=SEEDED_VERSION,
+                case_version_after=SEEDED_VERSION + 1,
             ),
         )
     db.commit()
@@ -883,13 +1046,13 @@ def test_recompute_restores_a_terminal_case_consistently(db: psycopg.Connection)
         reason="projection behind a terminal ledger",
         divergence_code=DivergenceCode.PROJECTION_VS_LEDGER,
     )
-    recompute_projection(db, case_id, expected_case_version=1)
+    recompute_projection(db, case_id, expected_case_version=SEEDED_VERSION)
 
     with db.cursor() as cursor:
         facts = load_case_facts(cursor, case_id, lock=False)
     assert facts.current_state == "CLOSED_COUNTED"
     assert facts.current_status == "CLOSED_COUNTED"
-    assert facts.case_version == 2, "the version agrees with the ledger"
+    assert facts.case_version == SEEDED_VERSION + 1, "the version agrees with the ledger"
     assert facts.terminal_locked_at is not None, "the terminal lock is taken"
     assert facts.diagnostic_hold is True, "the hold survives the repair"
 
@@ -907,7 +1070,9 @@ def test_recompute_restores_a_terminal_case_consistently(db: psycopg.Connection)
     with db.cursor() as cursor:
         facts = load_case_facts(cursor, case_id, lock=False)
     assert facts.diagnostic_hold is False
-    assert facts.case_version == 2, "the exit did not advance the projection either"
+    assert facts.case_version == SEEDED_VERSION + 1, (
+        "the exit did not advance the projection either"
+    )
 
 
 # --- PLS-076: the monitor raises its own notification, and nothing else ------
@@ -936,7 +1101,7 @@ def test_pls076_scan_and_hold_under_the_monitor_role_is_visible_elsewhere(
     """
     setup = psycopg.connect(migrated_database)
     case_id = seed_case(setup)
-    commit_transition(setup, case_id, "EVIDENCE_COLLECTION", 1)
+    commit_transition(setup, case_id, "EVIDENCE_COLLECTION", SEEDED_VERSION)
     setup.close()
 
     monitor = monitor_connection(migrated_database)
@@ -1039,37 +1204,44 @@ def test_pls076_a_refused_notification_rolls_back_the_whole_hold(
 ) -> None:
     """`14` §3.3 makes event and notification one transaction; so is the failure.
 
-    A hold left standing behind a notification that was refused would be the
-    worst of both: the case blocked, and nobody told why.
+    The failure is provoked inside the real `EnterDiagnosticHold`, not in
+    hand-written SQL followed by an explicit rollback: that would only prove
+    that a rollback rolls back. The monitor's outbox privilege is withdrawn for
+    the duration, so the notification fails where the command writes it, and
+    what is asserted is that the command left nothing behind — no hold, and no
+    hold event — read on a separate connection.
     """
     setup = psycopg.connect(migrated_database)
     case_id = seed_case(setup)
-    setup.close()
+    with setup.cursor() as cursor:
+        events_before = cursor.execute(
+            "SELECT count(*) FROM event WHERE case_id = %s", (case_id,)
+        ).fetchone()[0]
+        cursor.execute("REVOKE INSERT ON TABLE outbox FROM pls_monitor")
+    setup.commit()
 
-    monitor = monitor_connection(migrated_database)
     try:
-        with monitor.cursor() as cursor:
-            event_id = append_event(
-                cursor,
-                EventRecord(type="DIAGNOSTIC_HOLD_ENTERED", actor_type="system", case_id=case_id),
-            )
-            cursor.execute(
-                "UPDATE case_record SET diagnostic_hold = true, reason_event_id = %s WHERE id = %s",
-                (event_id, case_id),
-            )
+        monitor = monitor_connection(migrated_database)
+        try:
             with pytest.raises(psycopg.Error):
-                cursor.execute(
-                    """
-                    INSERT INTO outbox
-                      (id, logical_notification_id, case_id, kind, payload_ref,
-                       created_tx_event_id)
-                    VALUES (%s, %s, %s, 'decision', 'synthetic', %s)
-                    """,
-                    (uuid7(), f"synthetic-rollback-{case_id}", case_id, event_id),
+                enter_diagnostic_hold(
+                    monitor,
+                    case_id,
+                    reason="synthetic divergence",
+                    actor_type="system",
+                    actor_id="invariant-monitor",
+                    divergence_code=DivergenceCode.PROJECTION_VS_LEDGER,
                 )
-        monitor.rollback()
+        finally:
+            monitor.close()
     finally:
-        monitor.close()
+        with setup.cursor() as cursor:
+            cursor.execute(
+                "GRANT INSERT (id, logical_notification_id, case_id, kind, payload_ref,"
+                " created_tx_event_id) ON TABLE outbox TO pls_monitor"
+            )
+        setup.commit()
+        setup.close()
 
     observer = psycopg.connect(migrated_database)
     try:
@@ -1078,9 +1250,13 @@ def test_pls076_a_refused_notification_rolls_back_the_whole_hold(
             events = cursor.execute(
                 "SELECT count(*) FROM event WHERE case_id = %s", (case_id,)
             ).fetchone()[0]
+            notifications = cursor.execute(
+                "SELECT count(*) FROM outbox WHERE case_id = %s", (case_id,)
+            ).fetchone()[0]
         assert facts.diagnostic_hold is False, "a hold survived its refused notification"
         assert facts.reason_event_id is None
-        assert events == 0, "the hold event survived its refused notification"
+        assert events == events_before, "the hold event survived its refused notification"
+        assert notifications == 0
     finally:
         observer.close()
 
@@ -1097,3 +1273,72 @@ def test_pls076_the_monitor_still_cannot_touch_delivery_or_existing_rows(
         assert db.execute(
             "SELECT has_table_privilege('pls_monitor', 'outbox', %s)", (privilege,)
         ).fetchone() == (False,), f"the monitor must hold no {privilege} on outbox"
+
+
+# --- review finding 1: a lost ledger is a divergence, not an exemption ------
+
+
+def seed_case_without_ledger(connection: psycopg.Connection) -> UUID:
+    """A stored case with no transitions at all — the shape of a lost ledger.
+
+    `17 v0.3` §3.7 шаг 4 writes the case row and its genesis transition in one
+    commit, so this state cannot arise from an unfinished creation. It arises
+    from losing the ledger, which is exactly what the monitor must catch.
+    """
+    case_id = uuid7()
+    with connection.cursor() as cursor:
+        cursor.execute(
+            """
+            INSERT INTO case_record (id, current_state, case_version, depth_level, timezone)
+            VALUES (%s, 'EXECUTION', 2, 'std', 'UTC')
+            """,
+            (case_id,),
+        )
+    connection.commit()
+    return case_id
+
+
+def test_a_case_without_any_ledger_is_reported_as_diverging(
+    db: psycopg.Connection,
+) -> None:
+    """An inner join used to drop such a case, and the monitor never saw it."""
+    case_id = seed_case_without_ledger(db)
+    with db.cursor() as cursor:
+        found = [d for d in invariant_monitor.scan(cursor) if d.case_id == case_id]
+    db.rollback()
+    assert len(found) == 1
+    assert found[0].code is DivergenceCode.PROJECTION_VS_LEDGER
+    assert "no ledger transitions" in found[0].detail
+
+
+def test_a_lost_ledger_cannot_be_cleared_by_registering_a_defect(
+    db: psycopg.Connection,
+) -> None:
+    """The consequence the dropped row hid: a hold liftable by doing nothing.
+
+    While the check silently passed such a case, the exit gate — which re-runs
+    exactly that check — also passed it, so `RegisterDefect` alone satisfied
+    both gates and unblocked a case whose ledger was gone. Now the exit refuses,
+    and the recovery command refuses too: a lost ledger is restore `21` §3, not
+    something a compensating command can rebuild.
+    """
+    case_id = seed_case_without_ledger(db)
+    held = [d for d in invariant_monitor.scan_and_hold(db) if d.case_id == case_id]
+    assert len(held) == 1
+
+    register_defect(
+        db,
+        case_id,
+        expected_case_version=2,
+        defect_class="NOTE",
+        criterion="synthetic",
+        rationale="cause recorded, ledger still gone",
+    )
+    with pytest.raises(DivergenceUnresolved):
+        exit_diagnostic_hold(db, case_id, resolution="premature")
+
+    with pytest.raises(LedgerBehindProjection):
+        recompute_projection(db, case_id, expected_case_version=2)
+
+    with db.cursor() as cursor:
+        assert load_case_facts(cursor, case_id, lock=False).diagnostic_hold is True

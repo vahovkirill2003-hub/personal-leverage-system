@@ -63,13 +63,18 @@ def scan_and_hold(connection: psycopg.Connection) -> list[Divergence]:
     them is lost when the connection closes — the monitor would appear to work
     while holding nothing outside its own session.
 
-    **The divergence is re-established under the row lock.** The scan reads
-    without locking, so a writer may commit in between and bring the case back
-    into agreement; `precondition` re-runs the checks for that one case inside
-    the hold transaction. Note the guarantee this rests on: every path that
-    changes a case takes `SELECT … FOR UPDATE` on its row first (`17` §3.3 шаг 1,
-    §3.9 шаг 1). A future writer that skips that lock would defeat the
-    re-check — which is what the `SM-APP-01` guardrail exists to prevent.
+    **The reason is established under the row lock, not before it.** The first
+    scan reads without locking, so between it and the write another writer may
+    have repaired the case — or broken it differently. `reason_under_lock`
+    re-runs the checks for that one case inside the hold transaction and
+    supplies the code and facts that get recorded, so the hold never cites a
+    divergence that had already been replaced by another. Note the guarantee
+    this rests on: every path that changes a case takes `SELECT … FOR UPDATE` on
+    its row first (`17` §3.3 шаг 1, §3.9 шаг 1). A future writer that skips that
+    lock would defeat the re-check — which is what the `SM-APP-01` guardrail
+    exists to prevent.
+
+    What is returned is likewise what was recorded, not what the first scan saw.
 
     A case already held is skipped rather than reported twice: the operator is
     working on it and a second notification would say nothing new.
@@ -77,28 +82,28 @@ def scan_and_hold(connection: psycopg.Connection) -> list[Divergence]:
     _requires_idle(connection)
 
     with connection.cursor() as cursor:
-        divergences = scan(cursor)
+        candidates = scan(cursor)
     connection.rollback()  # the scan is read-only; close its transaction before writing
 
     held: list[Divergence] = []
-    for divergence in divergences:
+    for candidate in candidates:
 
-        def still_diverging(cursor: psycopg.Cursor, facts: CaseFacts) -> bool:
-            return bool(scan(cursor, facts.case_id))
+        def current_divergence(cursor: psycopg.Cursor, facts: CaseFacts) -> Divergence | None:
+            found = scan(cursor, facts.case_id)
+            return found[0] if found else None
 
         try:
-            enter_diagnostic_hold(
+            outcome = enter_diagnostic_hold(
                 connection,
-                divergence.case_id,
-                reason=divergence.as_reason(),
+                candidate.case_id,
                 actor_type="system",
                 actor_id="invariant-monitor",
-                divergence_code=divergence.code,
-                precondition=still_diverging,
+                reason_under_lock=current_divergence,
             )
         except (HoldAlreadyActive, DivergenceResolved):
             continue
-        held.append(divergence)
+        assert outcome.divergence is not None
+        held.append(outcome.divergence)
     return held
 
 
