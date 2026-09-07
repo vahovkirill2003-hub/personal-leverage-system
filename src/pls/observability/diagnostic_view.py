@@ -295,8 +295,7 @@ def render(diagnostic: CaseDiagnostic) -> str:
             "DIAGNOSTIC HOLD — active, REASON MISSING",
             f"  reason event {hold.reason_event_id or '-'}"
             "  (absent or dangling — `17 v0.3` §5 requires one)",
-            "  this combination is itself damage: the hold stands and its basis"
-            " cannot be read",
+            "  this combination is itself damage: the hold stands and its basis cannot be read",
         ]
     elif hold.active:
         lines += [
