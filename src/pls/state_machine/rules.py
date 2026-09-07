@@ -1,0 +1,1444 @@
+"""RuleCatalog — the executable form of the `03 v2.1` transition tables.
+
+`17 v0.3` §1.3 is explicit about what this module may and may not be: it is a
+deterministic parse of `03`, not a second normative source. It adds no rule,
+removes none, and reformulates none; where the catalogue and `03` disagree, the
+catalogue is the defect.
+
+The parse covers 78 rules over six tables:
+
+    §7  основной контур                      27   R01–R27
+    §8  действия, возвраты и повторные гейты  21   R28–R48
+    §9  ожидания, таймауты и актуальность     16   R49–R64
+    §10.1 подготовка                           6   R65–R70
+    §10.2 нагрузка и расходы                   4   R71–R74
+    §10.3 необратимый предел                   2   R75–R76
+    §16.1 поздний внешний ответ                2   R77–R78
+
+The 12 rows of `03` §11 are deliberately absent: they are negative statements,
+each closed by a T20 test, and a "rule" that exists only to be refused would
+give the resolver something to return.
+
+**Source states are concrete.** `03` writes some rows against a described set
+("любое нетерминальное состояние после входа в `EXPERIMENT_PLANNING`"). Those
+descriptions are expanded here into explicit state sets, and where a described
+set overlaps a row that names a state outright, the named row wins: the general
+row's set excludes the states another row covers for the same trigger. Without
+that rule the parse would make `03` contradict itself — §7 sends `EXECUTION` +
+`STOP_TRIGGERED` to `EVIDENCE_COLLECTION` and §8 sends "любое нетерминальное
+состояние" there as well — and a resolver that had to choose between two rules
+for one input would not be deterministic.
+
+**Everything not written in `03` stays out of the catalogue.** A rule carries
+the `03` text of its "Обязательные записи" and "Требуется подтверждение
+Кирилла" columns verbatim, so a reader can check the row against its source
+without leaving the file.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from enum import StrEnum
+
+from pls.state_machine import ACTIVE_STATES, PAUSED_STATES, STATES
+
+#: `USER_ACCEPTANCE` carries a mode (`03 v2.1` §2); other states carry none.
+USER_ACCEPTANCE_MODES = frozenset({"INITIAL", "REVALIDATED", "RESUMPTION_ONLY"})
+
+#: The three states before Experiment Planning, where an entry may still be
+#: closed administratively (`03 v2.1` §7, §8, §9; `PLS-063`).
+PRE_PLANNING_STATES = frozenset({"INTAKE", "CLARIFICATION", "FACT_UNKNOWN_MAPPING"})
+
+#: Preparation runs from `INTAKE` to the first `USER_ACCEPTANCE` (`03` §10.1).
+PREPARATION_STATES = frozenset(
+    {
+        "INTAKE",
+        "CLARIFICATION",
+        "FACT_UNKNOWN_MAPPING",
+        "EXPERIMENT_PLANNING",
+        "DOSSIER_ASSEMBLY",
+        "TECHNICAL_REVIEW",
+        "SYSTEM_ACCEPTANCE",
+        "REWORK_REQUIRED",
+        "REVALIDATION_REQUIRED",
+        "TECHNICAL_REVIEW_ESCALATION",
+    }
+)
+
+#: Every state a case can hold without being terminal.
+NON_TERMINAL_STATES = ACTIVE_STATES | PAUSED_STATES
+
+#: The three closing states of `03` §10.3, which `DAY_14_REACHED` preserves.
+CLOSING_STATES = frozenset({"EVIDENCE_COLLECTION", "EXPERIMENT_CLOSURE", "DECISION_UPDATE"})
+
+TERMINAL_STATES = frozenset({"CLOSED_COUNTED", "CLOSED_NOT_COUNTED", "REJECTED_BEFORE_EXECUTION"})
+
+
+class OutcomeKind(StrEnum):
+    """The five outcome kinds of `17 v0.3` §1.3. Every rule has exactly one."""
+
+    STATE_TRANSITION = "STATE_TRANSITION"
+    SELF_TRANSITION = "SELF_TRANSITION"
+    ADMINISTRATIVE_DISPOSITION = "ADMINISTRATIVE_DISPOSITION"
+    TERMINAL_ANNOTATION = "TERMINAL_ANNOTATION"
+    LINKED_CASE_CREATION = "LINKED_CASE_CREATION"
+
+
+@dataclass(frozen=True)
+class ResolutionContext:
+    """The authoritative facts a resolver may read (`03 v2.1` §9.1).
+
+    Every field is read from committed case records. Nothing here comes from the
+    caller, from message text, or from a model result: `03` §9.1 п. 4 refuses a
+    caller-supplied target outright, and a discriminator taken from the caller
+    would be the same defect wearing another name.
+
+    Defaults describe a fresh case that has not entered Experiment Planning, so
+    a resolver call that forgets a field fails closed rather than opening a
+    later-stage route.
+    """
+
+    planning_entered: bool = False
+    experiment_started: bool = False
+    countable_external_action: bool = False
+    preparation_suspended: bool = False
+    workload_suspended: bool = False
+    deferred_decision_pending: bool = False
+    counted: bool = False
+    unrecorded_available_data: bool = False
+    user_acceptance_mode: str | None = None
+    return_state: str | None = None
+    routed_target: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.user_acceptance_mode is not None:
+            if self.user_acceptance_mode not in USER_ACCEPTANCE_MODES:
+                raise ValueError(f"unknown user acceptance mode: {self.user_acceptance_mode}")
+        for name in ("return_state", "routed_target"):
+            value = getattr(self, name)
+            if value is not None and value not in STATES:
+                raise ValueError(f"{name} is not a state of `03`: {value}")
+
+
+@dataclass(frozen=True)
+class Qualifier:
+    """A named predicate over authoritative context, quoting its `03` phrase.
+
+    Rules whose `03` row is qualified in prose ("до первого внешнего действия",
+    "приостановленное подготовительное состояние") carry that qualification here
+    instead of losing it in a comment. The name is written into the transition's
+    guard record, so the reason a rule applied stays readable afterwards.
+    """
+
+    name: str
+    phrase: str
+    predicate: Callable[[ResolutionContext], bool]
+
+    def __call__(self, context: ResolutionContext) -> bool:
+        return self.predicate(context)
+
+
+ALWAYS = Qualifier("ALWAYS", "", lambda _: True)
+BEFORE_PLANNING = Qualifier("BEFORE_PLANNING", "до Planning", lambda c: not c.planning_entered)
+AFTER_PLANNING = Qualifier(
+    "AFTER_PLANNING", "после входа в EXPERIMENT_PLANNING", lambda c: c.planning_entered
+)
+BEFORE_FIRST_ACTION = Qualifier(
+    "BEFORE_FIRST_ACTION",
+    "до первого действия",
+    lambda c: not c.countable_external_action,
+)
+BEFORE_FIRST_START = Qualifier(
+    "BEFORE_FIRST_START", "до первого запуска", lambda c: not c.experiment_started
+)
+AFTER_FIRST_START = Qualifier(
+    "AFTER_FIRST_START",
+    "`experiment_started_at` уже существует",
+    lambda c: c.experiment_started,
+)
+PREPARATION_SUSPENDED = Qualifier(
+    "PREPARATION_SUSPENDED",
+    "приостановленное подготовительное состояние",
+    lambda c: c.preparation_suspended,
+)
+SUSPENDED_BEFORE_PLANNING = Qualifier(
+    "SUSPENDED_BEFORE_PLANNING",
+    "приостановленное состояние до входа в `EXPERIMENT_PLANNING`",
+    lambda c: c.preparation_suspended and not c.planning_entered,
+)
+SUSPENDED_AFTER_PLANNING = Qualifier(
+    "SUSPENDED_AFTER_PLANNING",
+    "приостановленное состояние после входа в `EXPERIMENT_PLANNING`",
+    lambda c: c.preparation_suspended and c.planning_entered,
+)
+WORKLOAD_SUSPENDED = Qualifier(
+    "WORKLOAD_SUSPENDED", "с приостановленной нагрузкой", lambda c: c.workload_suspended
+)
+DEFERRED_DECISION = Qualifier(
+    "DEFERRED_DECISION",
+    "в отложенном Decision Update",
+    lambda c: c.deferred_decision_pending,
+)
+OPERATIONAL_WAIT = Qualifier(
+    "OPERATIONAL_WAIT",
+    "в операционном ожидании",
+    lambda c: not c.deferred_decision_pending,
+)
+COUNTED = Qualifier("COUNTED", "`G18_COUNTED`", lambda c: c.counted)
+NOT_COUNTED = Qualifier("NOT_COUNTED", "`G18_COUNTED` не выполнен", lambda c: not c.counted)
+RETURN_BEFORE_PLANNING = Qualifier(
+    "RETURN_BEFORE_PLANNING",
+    "возврат в `INTAKE`, `CLARIFICATION` или `FACT_UNKNOWN_MAPPING` до Planning",
+    lambda c: not c.planning_entered and c.return_state in PRE_PLANNING_STATES,
+)
+
+
+@dataclass(frozen=True)
+class Routing:
+    """A multi-target rule's routing predicate (`03 v2.1` §9.1).
+
+    The rule stays one rule. `targets` lists every admissible target, and
+    `resolve` picks between them from authoritative context alone. A target
+    offered by the caller is only ever compared against this result; a mismatch
+    is a refusal without partial effect, never a reason to follow the caller.
+    """
+
+    name: str
+    predicate_phrase: str
+    resolve: Callable[[ResolutionContext], str | None]
+
+
+def _routed(context: ResolutionContext) -> str | None:
+    """Target computed by the routing engine from the case's own records."""
+    return context.routed_target
+
+
+NEAREST_SOURCE = Routing(
+    "NEAREST_SOURCE", "определён ближайший источник дефекта (`03` §8)", _routed
+)
+CHANGE_SOURCE = Routing("CHANGE_SOURCE", "определён источник изменения (`03` §8)", _routed)
+MATERIALITY = Routing(
+    "MATERIALITY", "определена материальность изменения (`03` §15, §10.1)", _routed
+)
+RETURN_STATE = Routing(
+    "RETURN_STATE",
+    "зафиксированное состояние возврата паузы (`03` §9)",
+    lambda c: c.return_state,
+)
+UNRECORDED_DATA = Routing(
+    "UNRECORDED_DATA",
+    "«есть незарегистрированные доступные данные» (`03 v2.1` §9.1, `PLS-068`)",
+    lambda c: "EVIDENCE_COLLECTION" if c.unrecorded_available_data else "EXPERIMENT_CLOSURE",
+)
+
+
+@dataclass(frozen=True)
+class Rule:
+    """One row of a `03 v2.1` transition table in executable form."""
+
+    id: str
+    source: str
+    source_states: frozenset[str]
+    triggers: tuple[str, ...]
+    guards: tuple[str, ...]
+    guard_text: str
+    outcome_kind: OutcomeKind
+    targets: tuple[str, ...]
+    required_records: str
+    confirmation: str
+    command: str
+    modes: frozenset[str] = frozenset()
+    qualifier: Qualifier = ALWAYS
+    routing: Routing | None = None
+    creates_case: bool = False
+    target_mode: str | None = None
+    notes: str = ""
+    excluded_states: frozenset[str] = field(default_factory=frozenset)
+
+    def __post_init__(self) -> None:
+        unknown = (self.source_states | frozenset(self.targets)) - STATES
+        if unknown:
+            raise ValueError(f"{self.id}: states outside `03`: {sorted(unknown)}")
+        if self.modes - USER_ACCEPTANCE_MODES:
+            raise ValueError(f"{self.id}: unknown user acceptance mode")
+        if self.outcome_kind is OutcomeKind.STATE_TRANSITION and not self.targets:
+            raise ValueError(f"{self.id}: a state transition needs a target")
+        if self.outcome_kind is OutcomeKind.SELF_TRANSITION and self.targets:
+            raise ValueError(f"{self.id}: a self transition has no target of its own")
+        if len(self.targets) > 1 and self.routing is None:
+            raise ValueError(f"{self.id}: a multi-target rule needs a routing predicate")
+
+    @property
+    def multi_target(self) -> bool:
+        return len(self.targets) > 1
+
+    def target_for(self, context: ResolutionContext) -> str | None:
+        """The single target this rule commits to for the given context.
+
+        `None` for outcome kinds that name no target. For a multi-target rule
+        the answer comes from the routing predicate; a routing predicate that
+        cannot decide yields `None`, which the executive layer must treat as a
+        refusal rather than as a default.
+        """
+        if self.outcome_kind is OutcomeKind.SELF_TRANSITION:
+            return None
+        if not self.targets:
+            return None
+        if len(self.targets) == 1:
+            return self.targets[0]
+        assert self.routing is not None  # guaranteed by __post_init__
+        computed = self.routing.resolve(context)
+        return computed if computed in self.targets else None
+
+
+def _rule(
+    identifier: str,
+    source: str,
+    *,
+    states: frozenset[str] | set[str],
+    triggers: tuple[str, ...],
+    guards: tuple[str, ...] = (),
+    guard_text: str,
+    kind: OutcomeKind = OutcomeKind.STATE_TRANSITION,
+    targets: tuple[str, ...] = (),
+    records: str,
+    confirmation: str,
+    command: str,
+    modes: frozenset[str] = frozenset(),
+    qualifier: Qualifier = ALWAYS,
+    routing: Routing | None = None,
+    creates_case: bool = False,
+    target_mode: str | None = None,
+    notes: str = "",
+    excluded_states: frozenset[str] = frozenset(),
+) -> Rule:
+    return Rule(
+        id=identifier,
+        source=source,
+        source_states=frozenset(states),
+        triggers=triggers,
+        guards=guards,
+        guard_text=guard_text,
+        outcome_kind=kind,
+        targets=targets,
+        required_records=records,
+        confirmation=confirmation,
+        command=command,
+        modes=modes,
+        qualifier=qualifier,
+        routing=routing,
+        creates_case=creates_case,
+        target_mode=target_mode,
+        notes=notes,
+        excluded_states=frozenset(excluded_states),
+    )
+
+
+_ADMIN_RECORD = "Полная административная запись"
+_ADMIN_CONFIRM = "Только если зависит от выбора Кирилла"
+_ADMIN_TARGETLESS = (
+    "Административная обработка входа завершена; продуктовый статус и новое"
+    " состояние кейса не создаются"
+)
+
+#: `03 v2.1` §7 — основной контур, 27 правил.
+_SECTION_7: tuple[Rule, ...] = (
+    _rule(
+        "R01",
+        "03 v2.1 §7 строка 1",
+        states=frozenset(),
+        triggers=("CASE_SUBMITTED",),
+        guard_text="Есть конкретная возможность или решение",
+        targets=("INTAKE",),
+        records="Сообщение, дата, материалы, baseline",
+        confirmation="Нет; сообщение запускает Intake, не Execution",
+        command="SubmitOpportunity",
+        creates_case=True,
+        notes="Единственное правило без исходного состояния: генезис кейса (`17 v0.3` §3.7)",
+    ),
+    _rule(
+        "R02",
+        "03 v2.1 §7 строка 2",
+        states={"INTAKE"},
+        triggers=("INTAKE_ACCEPTED",),
+        guards=("G01_SCOPE",),
+        guard_text="`G01_SCOPE`",
+        targets=("CLARIFICATION",),
+        records="Вопрос, scope, актуальность",
+        confirmation="Да, если вопрос существенно переформулирован",
+        command="CompleteStage",
+    ),
+    _rule(
+        "R03",
+        "03 v2.1 §7 строка 3",
+        states={"INTAKE"},
+        triggers=("PRE_EXPERIMENT_DISMISSED",),
+        guards=("G27_PRE_EXPERIMENT_DISMISSIBLE",),
+        guard_text="`G27_PRE_EXPERIMENT_DISMISSIBLE`",
+        kind=OutcomeKind.ADMINISTRATIVE_DISPOSITION,
+        records=(
+            "Полная административная запись; отсутствие внешнего действия, расхода и обязательства"
+        ),
+        confirmation=_ADMIN_CONFIRM,
+        command="DismissPreExperiment",
+        notes=_ADMIN_TARGETLESS,
+    ),
+    _rule(
+        "R04",
+        "03 v2.1 §7 строка 4",
+        states={"CLARIFICATION"},
+        triggers=("CLARIFICATION_COMPLETED",),
+        guards=("G02_CLARIFIED",),
+        guard_text="`G02_CLARIFIED`",
+        targets=("FACT_UNKNOWN_MAPPING",),
+        records="Цель, ставка, альтернативы, ограничения",
+        confirmation="Да для существенных интерпретаций",
+        command="CompleteStage",
+    ),
+    _rule(
+        "R05",
+        "03 v2.1 §7 строка 5",
+        states={"CLARIFICATION"},
+        triggers=("PRE_EXPERIMENT_DISMISSED",),
+        guards=("G27_PRE_EXPERIMENT_DISMISSIBLE",),
+        guard_text="`G27_PRE_EXPERIMENT_DISMISSIBLE`",
+        kind=OutcomeKind.ADMINISTRATIVE_DISPOSITION,
+        records=_ADMIN_RECORD,
+        confirmation=_ADMIN_CONFIRM,
+        command="DismissPreExperiment",
+        notes=_ADMIN_TARGETLESS,
+    ),
+    _rule(
+        "R06",
+        "03 v2.1 §7 строка 6",
+        states={"FACT_UNKNOWN_MAPPING"},
+        triggers=("MAP_COMPLETED",),
+        guards=("G03_MAP_READY",),
+        guard_text="`G03_MAP_READY`",
+        targets=("EXPERIMENT_PLANNING",),
+        records="Карта, источники, даты, неизвестное",
+        confirmation="Да для личных фактов и спорных трактовок",
+        command="CompleteStage",
+    ),
+    _rule(
+        "R07",
+        "03 v2.1 §7 строка 7",
+        states={"FACT_UNKNOWN_MAPPING"},
+        triggers=("PRE_EXPERIMENT_DISMISSED",),
+        guards=("G27_PRE_EXPERIMENT_DISMISSIBLE",),
+        guard_text="`G27_PRE_EXPERIMENT_DISMISSIBLE`",
+        kind=OutcomeKind.ADMINISTRATIVE_DISPOSITION,
+        records=_ADMIN_RECORD,
+        confirmation=_ADMIN_CONFIRM,
+        command="DismissPreExperiment",
+        notes=_ADMIN_TARGETLESS,
+    ),
+    _rule(
+        "R08",
+        "03 v2.1 §7 строка 8",
+        states={"EXPERIMENT_PLANNING"},
+        triggers=("PLAN_COMPLETED",),
+        guards=("G04_PLAN_READY",),
+        guard_text="`G04_PLAN_READY`",
+        targets=("DOSSIER_ASSEMBLY",),
+        records="Гипотеза, действия, доказательства, условия, срок, лимиты",
+        confirmation="Да для компромисса, лимита или расхода",
+        command="CompleteStage",
+    ),
+    _rule(
+        "R09",
+        "03 v2.1 §7 строка 9",
+        states={"DOSSIER_ASSEMBLY"},
+        triggers=("DOSSIER_READY",),
+        guards=("G05_DOSSIER_READY",),
+        guard_text="`G05_DOSSIER_READY`",
+        targets=("TECHNICAL_REVIEW",),
+        records="Версия и пробелы",
+        confirmation="Нет",
+        command="PublishRevision",
+    ),
+    _rule(
+        "R10",
+        "03 v2.1 §7 строка 10",
+        states={"TECHNICAL_REVIEW"},
+        triggers=("TECH_REVIEW_PASSED",),
+        guards=("G06_TECH_PASSED",),
+        guard_text="`G06_TECH_PASSED`",
+        targets=("SYSTEM_ACCEPTANCE",),
+        records="Отчёт и версия",
+        confirmation="Нет",
+        command="CommitGateRecord",
+    ),
+    _rule(
+        "R11",
+        "03 v2.1 §7 строка 11",
+        states={"SYSTEM_ACCEPTANCE"},
+        triggers=("SYSTEM_ACCEPTED",),
+        guards=("G06_TECH_PASSED",),
+        guard_text="`G06_TECH_PASSED`; контракт выполнен",
+        targets=("USER_ACCEPTANCE",),
+        records="Результат, версия, режим",
+        confirmation="Нет на переход",
+        command="CommitGateRecord",
+        notes="Режим цели — `INITIAL` или `REVALIDATED` по истории приёмок кейса",
+    ),
+    _rule(
+        "R12",
+        "03 v2.1 §7 строка 12",
+        states={"SYSTEM_ACCEPTANCE"},
+        triggers=("SYSTEM_ACCEPTED_WITH_GAPS",),
+        guards=("G06_TECH_PASSED",),
+        guard_text="`G06_TECH_PASSED`; только допустимые пробелы",
+        targets=("USER_ACCEPTANCE",),
+        records="Каждый пробел, влияние и версия",
+        confirmation="Нет; Кирилл принимает пробелы отдельно",
+        command="CommitGateRecord",
+        notes="Режим цели — `INITIAL` или `REVALIDATED` по истории приёмок кейса",
+    ),
+    _rule(
+        "R13",
+        "03 v2.1 §7 строка 13",
+        states={"USER_ACCEPTANCE"},
+        modes=frozenset({"INITIAL", "REVALIDATED"}),
+        qualifier=BEFORE_FIRST_START,
+        triggers=("USER_ACCEPTED",),
+        guards=("G07_SYSTEM_ACCEPTED", "G08_FULL_USER_ACCEPTED", "G28_EXPERIMENT_STARTABLE"),
+        guard_text=(
+            "`G07_SYSTEM_ACCEPTED`, `G08_FULL_USER_ACCEPTED`, `G28_EXPERIMENT_STARTABLE`;"
+            " для `REVALIDATED` также `G13_REPEAT_GATES_COMPLETE`"
+        ),
+        targets=("EXECUTION",),
+        records=(
+            "Версия, действия, пакеты, пробелы, расходы; неизменяемые"
+            " `experiment_started_at`, принятая длительность, плановый и абсолютный deadlines"
+        ),
+        confirmation="Да, явно",
+        command="ConsumeDecisionIntent",
+        notes="Однократное `EXPERIMENT_STARTED` сопровождает `USER_ACCEPTED` (`03` §10.3)",
+    ),
+    _rule(
+        "R14",
+        "03 v2.1 §7 строка 14",
+        states={"USER_ACCEPTANCE"},
+        modes=frozenset({"REVALIDATED"}),
+        qualifier=AFTER_FIRST_START,
+        triggers=("USER_ACCEPTED",),
+        guards=(
+            "G07_SYSTEM_ACCEPTED",
+            "G08_FULL_USER_ACCEPTED",
+            "G13_REPEAT_GATES_COMPLETE",
+            "G20_WITHIN_TIMEBOX",
+        ),
+        guard_text=(
+            "`G07_SYSTEM_ACCEPTED`, `G08_FULL_USER_ACCEPTED`, `G13_REPEAT_GATES_COMPLETE`,"
+            " `G20_WITHIN_TIMEBOX`; `experiment_started_at` уже существует"
+        ),
+        targets=("EXECUTION",),
+        records="Версия, срок, действия, пакеты, пробелы, расходы; исходный старт без сброса",
+        confirmation="Да, явно",
+        command="ConsumeDecisionIntent",
+    ),
+    _rule(
+        "R15",
+        "03 v2.1 §7 строка 15",
+        states={"USER_ACCEPTANCE"},
+        modes=frozenset({"INITIAL"}),
+        triggers=("USER_REJECTED",),
+        guards=("G25_INITIAL_REJECTION_ONLY",),
+        guard_text="`G25_INITIAL_REJECTION_ONLY`",
+        targets=("REJECTED_BEFORE_EXECUTION",),
+        records="Окончательный отказ, причина, версия, отсутствие прежней приёмки/действия",
+        confirmation="Да, явно",
+        command="ConsumeDecisionIntent",
+    ),
+    _rule(
+        "R16",
+        "03 v2.1 §7 строка 16",
+        states={"USER_ACCEPTANCE"},
+        modes=frozenset({"REVALIDATED", "RESUMPTION_ONLY"}),
+        triggers=("USER_REJECTED",),
+        guard_text="Досье ранее принималось",
+        targets=("EXPERIMENT_CLOSURE",),
+        records="Отзыв продолжения, история приёмки, действия/их отсутствие, обязательства",
+        confirmation="Да, явно",
+        command="ConsumeDecisionIntent",
+    ),
+    _rule(
+        "R17",
+        "03 v2.1 §7 строка 17",
+        states={"EXECUTION"},
+        qualifier=BEFORE_FIRST_ACTION,
+        triggers=("LAUNCH_WITHDRAWN",),
+        guard_text=(
+            "Досье ранее принято; действие по `G24_COUNTABLE_EXTERNAL_ACTION` ещё не выполнено"
+        ),
+        targets=("EXPERIMENT_CLOSURE",),
+        records="Отзыв запуска, версия, отсутствие действия, ресурсы и обязательства",
+        confirmation="Да, явно",
+        command="ConsumeDecisionIntent",
+    ),
+    _rule(
+        "R18",
+        "03 v2.1 §7 строка 18",
+        states={"EXECUTION"},
+        triggers=("EXTERNAL_ACTION_COMPLETED",),
+        guards=("G09_ACTION_AUTHORIZED",),
+        guard_text=(
+            "`G08_FULL_USER_ACCEPTED` или `G12_RESUMPTION_ONLY_ACCEPTED`;"
+            " `G09_ACTION_AUTHORIZED`; при расходе `G10_EXPENSE_AUTHORIZED`"
+        ),
+        targets=("EVIDENCE_COLLECTION",),
+        records=(
+            "Действие, подтверждение, адресат/система, след/свидетельство, время, расход, результат"
+        ),
+        confirmation="Да заранее; повторно не нужно внутри действующего бесплатного пакета",
+        command="RecordExternalAction",
+    ),
+    _rule(
+        "R19",
+        "03 v2.1 §7 строка 19",
+        states={"EXECUTION"},
+        triggers=(
+            "SUCCESS_TRIGGERED",
+            "REVIEW_TRIGGERED",
+            "STOP_TRIGGERED",
+            "EXPERIMENT_DEADLINE_REACHED",
+        ),
+        guard_text="Основание зарегистрировано; будущие действия остановлены",
+        targets=("EVIDENCE_COLLECTION",),
+        records="Событие, время, данные, остаток ресурсов",
+        confirmation="Нет на остановку",
+        command="RecordConditionOutcome",
+        notes="Единственное правило каталога с несколькими триггерами одной строки `03`",
+    ),
+    _rule(
+        "R20",
+        "03 v2.1 §7 строка 20",
+        states={"EVIDENCE_COLLECTION"},
+        triggers=("EVIDENCE_READY",),
+        guards=("G15_EVIDENCE_READY", "G09_ACTION_AUTHORIZED", "G20_WITHIN_TIMEBOX"),
+        guard_text=(
+            "`G15_EVIDENCE_READY`, `G09_ACTION_AUTHORIZED`, `G20_WITHIN_TIMEBOX`;"
+            " review/stop не сработали"
+        ),
+        targets=("EXECUTION",),
+        records="Свидетельство, состояние условий, следующее действие",
+        confirmation="Нет, если полномочие ещё действует",
+        command="RecordEvidence",
+    ),
+    _rule(
+        "R21",
+        "03 v2.1 §7 строка 21",
+        states={"EVIDENCE_COLLECTION"},
+        triggers=("REVIEW_TRIGGERED",),
+        guards=("G15_EVIDENCE_READY",),
+        guard_text="`G15_EVIDENCE_READY`; review зарегистрирована",
+        targets=("REVIEW_CONDITION_HANDLING",),
+        records="Условие, доказательства, остаток срока/ресурсов",
+        confirmation="Нет на остановку",
+        command="RecordConditionOutcome",
+    ),
+    _rule(
+        "R22",
+        "03 v2.1 §7 строка 22",
+        states={"EVIDENCE_COLLECTION"},
+        triggers=("SUCCESS_TRIGGERED",),
+        guards=("G15_EVIDENCE_READY",),
+        guard_text="`G15_EVIDENCE_READY`; success проверяемо выполнена",
+        targets=("EXPERIMENT_CLOSURE",),
+        records="Условие, доказательства, дата",
+        confirmation="Нет",
+        command="RecordConditionOutcome",
+    ),
+    _rule(
+        "R23",
+        "03 v2.1 §7 строка 23",
+        states={"EVIDENCE_COLLECTION"},
+        triggers=("STOP_TRIGGERED",),
+        guards=("G15_EVIDENCE_READY", "G22_STOP_JUSTIFIED"),
+        guard_text="`G15_EVIDENCE_READY`, `G22_STOP_JUSTIFIED`",
+        targets=("EXPERIMENT_CLOSURE",),
+        records="Условие, данные и обязательства",
+        confirmation="Нет на остановку",
+        command="RecordConditionOutcome",
+    ),
+    _rule(
+        "R24",
+        "03 v2.1 §7 строка 24",
+        states={"EVIDENCE_COLLECTION"},
+        triggers=("EXPERIMENT_DEADLINE_REACHED",),
+        guard_text="Принятый срок наступил",
+        targets=("EXPERIMENT_CLOSURE",),
+        records="Срок, данные, пропуски, обязательства",
+        confirmation="Нет",
+        command="FireTimer",
+    ),
+    _rule(
+        "R25",
+        "03 v2.1 §7 строка 25",
+        states={"EXPERIMENT_CLOSURE"},
+        triggers=("CLOSURE_COMPLETED",),
+        guards=("G16_CLOSURE_COMPLETE", "G19_NO_OUTSTANDING_OBLIGATIONS"),
+        guard_text="`G16_CLOSURE_COMPLETE`, `G19_NO_OUTSTANDING_OBLIGATIONS`",
+        targets=("DECISION_UPDATE",),
+        records="Closure Report, baseline, предварительный статус",
+        confirmation="Да для личных фактов и обязательств",
+        command="CompleteClosure",
+    ),
+    _rule(
+        "R26",
+        "03 v2.1 §7 строка 26",
+        states={"DECISION_UPDATE"},
+        qualifier=COUNTED,
+        triggers=("DECISION_RECORDED",),
+        guards=("G17_DECISION_UPDATE_COMPLETE", "G18_COUNTED"),
+        guard_text="`G17_DECISION_UPDATE_COMPLETE`, `G18_COUNTED`",
+        targets=("CLOSED_COUNTED",),
+        records="Решение, уверенность, следующий шаг и доказательство зачёта",
+        confirmation="Да, явно",
+        command="CommitDecisionUpdate",
+    ),
+    _rule(
+        "R27",
+        "03 v2.1 §7 строка 27",
+        states={"DECISION_UPDATE"},
+        qualifier=NOT_COUNTED,
+        triggers=("DECISION_RECORDED",),
+        guards=("G17_DECISION_UPDATE_COMPLETE",),
+        guard_text="`G17_DECISION_UPDATE_COMPLETE`; `G18_COUNTED` не выполнен",
+        targets=("CLOSED_NOT_COUNTED",),
+        records="Решение, причина незачёта и следующий шаг",
+        confirmation="Да, явно",
+        command="CommitDecisionUpdate",
+    ),
+)
+
+
+#: `03 v2.1` §8 — действия, возвраты и повторные гейты, 21 правило.
+_SECTION_8: tuple[Rule, ...] = (
+    _rule(
+        "R28",
+        "03 v2.1 §8 строка 1",
+        states={"EXECUTION"},
+        triggers=("TR_ACTION_WITHIN_PACKAGE",),
+        guards=("G09_ACTION_AUTHORIZED", "G11_PACKAGE_IN_BOUNDS"),
+        guard_text="`G09_ACTION_AUTHORIZED`, `G11_PACKAGE_IN_BOUNDS`; расхода нет",
+        kind=OutcomeKind.SELF_TRANSITION,
+        records="Проверка границ, действие и ожидаемое доказательство",
+        confirmation="Нет повторного подтверждения",
+        command="RecordExternalAction",
+    ),
+    _rule(
+        "R29",
+        "03 v2.1 §8 строка 2",
+        states={"EXECUTION"},
+        triggers=("TR_ACTION_OUTSIDE_PACKAGE_AUTHORIZED",),
+        guards=("G09_ACTION_AUTHORIZED",),
+        guard_text="Есть индивидуальный `G09_ACTION_AUTHORIZED`; расхода нет",
+        kind=OutcomeKind.SELF_TRANSITION,
+        records="Действие, адресат, данные, риск, подтверждение",
+        confirmation="Да заранее",
+        command="RecordExternalAction",
+    ),
+    _rule(
+        "R30",
+        "03 v2.1 §8 строка 3",
+        states={"EXECUTION"},
+        triggers=("EXPENSE_REQUESTED",),
+        guards=("G10_EXPENSE_AUTHORIZED",),
+        guard_text="`G10_EXPENSE_AUTHORIZED`",
+        kind=OutcomeKind.SELF_TRANSITION,
+        records="Сумма, назначение, риск, подтверждение, факт",
+        confirmation="Да, для каждого расхода",
+        command="RequestExpense",
+    ),
+    _rule(
+        "R31",
+        "03 v2.1 §8 строка 4",
+        states={"EXECUTION"},
+        triggers=("PLANNED_ACTION_SKIPPED",),
+        guard_text="Пропуск зафиксирован",
+        targets=("EVIDENCE_COLLECTION",),
+        records="Причина и влияние на сигнал",
+        confirmation="Да, если это остановка или изменение плана",
+        command="SkipPlannedAction",
+    ),
+    _rule(
+        "R32",
+        "03 v2.1 §8 строка 5",
+        states=PRE_PLANNING_STATES,
+        qualifier=BEFORE_PLANNING,
+        triggers=("PRE_EXPERIMENT_DISMISSED",),
+        guards=("G27_PRE_EXPERIMENT_DISMISSIBLE",),
+        guard_text="`G27_PRE_EXPERIMENT_DISMISSIBLE`",
+        kind=OutcomeKind.ADMINISTRATIVE_DISPOSITION,
+        records=_ADMIN_RECORD,
+        confirmation=_ADMIN_CONFIRM,
+        command="DismissPreExperiment",
+        notes=(
+            "Строка §8 повторяет §7 строки 3, 5 и 7 для тех же трёх состояний и того же"
+            " триггера: содержательного различия между R32 и R03/R05/R07 в `03` нет"
+        ),
+    ),
+    _rule(
+        "R33",
+        "03 v2.1 §8 строка 6",
+        states=NON_TERMINAL_STATES,
+        excluded_states=frozenset({"EXECUTION", "EVIDENCE_COLLECTION"}),
+        qualifier=Qualifier(
+            "AFTER_PLANNING_BEFORE_FIRST_ACTION",
+            "после входа в Experiment Planning, но до первого действия",
+            lambda c: c.planning_entered and not c.countable_external_action,
+        ),
+        triggers=("STOP_TRIGGERED",),
+        guards=("G22_STOP_JUSTIFIED",),
+        guard_text="`G22_STOP_JUSTIFIED`; основание зарегистрировано",
+        targets=("EVIDENCE_COLLECTION",),
+        records=(
+            "Условие, данные, отсутствие `G24_COUNTABLE_EXTERNAL_ACTION`, предварительный незачёт"
+        ),
+        confirmation="Нет на безопасную остановку",
+        command="RecordConditionOutcome",
+        notes=(
+            "`EXECUTION` и `EVIDENCE_COLLECTION` исключены: для того же триггера их"
+            " называют поимённо §7 строки 19 и 23 (R19, R23)"
+        ),
+    ),
+    _rule(
+        "R34",
+        "03 v2.1 §8 строка 7",
+        states={"TECHNICAL_REVIEW"},
+        triggers=("TECH_REVIEW_RETURNED",),
+        guard_text=("За всю жизнь этого кейса было менее двух Gate Records `TECH_REVIEW_RETURNED`"),
+        targets=("REWORK_REQUIRED",),
+        records="Дефект, критичность, критерий, номер, версия и накопительный счётчик кейса",
+        confirmation="Нет",
+        command="CommitGateRecord",
+    ),
+    _rule(
+        "R35",
+        "03 v2.1 §8 строка 8",
+        states={"TECHNICAL_REVIEW"},
+        triggers=("THIRD_MANDATORY_DEFECT",),
+        guard_text=(
+            "За всю жизнь кейса уже было два обычных возврата и открыт любой критический"
+            " или обязательный дефект"
+        ),
+        targets=("TECHNICAL_REVIEW_ESCALATION",),
+        records="История возвратов, открытые дефекты, попытки, влияние, варианты",
+        confirmation="Нет на эскалацию",
+        command="CommitGateRecord",
+    ),
+    _rule(
+        "R36",
+        "03 v2.1 §8 строка 9",
+        states={"SYSTEM_ACCEPTANCE"},
+        triggers=("SYSTEM_RETURNED",),
+        guard_text="Есть обязательный/критичный пробел",
+        targets=("REWORK_REQUIRED",),
+        records="Причина, источник, критичность, версия",
+        confirmation="Нет",
+        command="CommitGateRecord",
+    ),
+    _rule(
+        "R37",
+        "03 v2.1 §8 строка 10",
+        states={"USER_ACCEPTANCE"},
+        triggers=("USER_RETURNED",),
+        guard_text="Есть явные замечания",
+        targets=("REWORK_REQUIRED",),
+        records="Замечания, материальность, результат",
+        confirmation="Да",
+        command="ConsumeDecisionIntent",
+    ),
+    _rule(
+        "R38",
+        "03 v2.1 §8 строка 11",
+        states={"REWORK_REQUIRED"},
+        triggers=("TR_REWORK_ROUTED",),
+        guard_text="Определён ближайший источник",
+        targets=(
+            "INTAKE",
+            "CLARIFICATION",
+            "FACT_UNKNOWN_MAPPING",
+            "EXPERIMENT_PLANNING",
+            "DOSSIER_ASSEMBLY",
+        ),
+        routing=NEAREST_SOURCE,
+        records="Маршрут, версия, причина, критерий исправления",
+        confirmation="По содержанию изменения",
+        command="RouteRework",
+    ),
+    _rule(
+        "R39",
+        "03 v2.1 §8 строка 12",
+        states=NON_TERMINAL_STATES,
+        excluded_states=frozenset({"PAUSED_USER"}),
+        triggers=("MATERIAL_CHANGE_DETECTED",),
+        guard_text="Изменение входит в раздел 15",
+        targets=("REVALIDATION_REQUIRED",),
+        records="Изменение, затронутые действия, аннулированные подтверждения",
+        confirmation="Нет на остановку; да на новую версию",
+        command="DetectMaterialChange",
+        notes="`PAUSED_USER` исключено: его называет поимённо §9 строка 5 (R53)",
+    ),
+    _rule(
+        "R40",
+        "03 v2.1 §8 строка 13",
+        states={"REVALIDATION_REQUIRED"},
+        triggers=("TR_REVALIDATION_ROUTED",),
+        guard_text="Определён источник изменения",
+        targets=("INTAKE", "CLARIFICATION", "FACT_UNKNOWN_MAPPING", "EXPERIMENT_PLANNING"),
+        routing=CHANGE_SOURCE,
+        records="Изменение, маршрут и обязательность трёх гейтов",
+        confirmation="По содержанию изменения",
+        command="RouteRevalidation",
+    ),
+    _rule(
+        "R41",
+        "03 v2.1 §8 строка 14",
+        states={"TECHNICAL_REVIEW_ESCALATION"},
+        triggers=("TR_ESCALATION_RESOLUTION_CHOSEN",),
+        guard_text="Дефект не принимается как есть",
+        targets=("REWORK_REQUIRED",),
+        records="Выбор, ресурс, границы, критерий",
+        confirmation="Да",
+        command="ResolveEscalation",
+    ),
+    _rule(
+        "R42",
+        "03 v2.1 §8 строка 15",
+        states={"TECHNICAL_REVIEW_ESCALATION"},
+        triggers=("REVIEWER_RECLASSIFIED_GAP",),
+        guard_text=(
+            "Ревьюер обосновал, почему дефект некритичен и может быть раскрытым пробелом;"
+            " запрещённые категории исключены"
+        ),
+        targets=("TECHNICAL_REVIEW",),
+        records="Автор переклассификации, основания, влияние и раскрытие",
+        confirmation="Нет на переклассификацию; пробел позднее принимает Кирилл",
+        command="ReclassifyDefect",
+    ),
+    _rule(
+        "R43",
+        "03 v2.1 §8 строка 16",
+        states={"TECHNICAL_REVIEW_ESCALATION"},
+        triggers=("TR_ESCALATION_CLOSURE_CHOSEN",),
+        guard_text="Исправление/сужение/данные/ресурс нецелесообразны",
+        targets=("EXPERIMENT_CLOSURE",),
+        records="Решение, причина, действия и обязательства",
+        confirmation="Да",
+        command="ResolveEscalation",
+    ),
+    _rule(
+        "R44",
+        "03 v2.1 §8 строка 17",
+        states={"REVIEW_CONDITION_HANDLING"},
+        triggers=("TR_REVIEW_CONTINUE_UNCHANGED",),
+        guards=("G21_REVIEW_RESOLVED", "G20_WITHIN_TIMEBOX"),
+        guard_text="`G21_REVIEW_RESOLVED`; версия неизменна; `G20_WITHIN_TIMEBOX`",
+        targets=("USER_ACCEPTANCE",),
+        target_mode="RESUMPTION_ONLY",
+        records="Причина, версия, оставшиеся действия, срок, ресурсы",
+        confirmation="Да в следующем состоянии",
+        command="RecordConditionOutcome",
+    ),
+    _rule(
+        "R45",
+        "03 v2.1 §8 строка 18",
+        states={"USER_ACCEPTANCE"},
+        modes=frozenset({"RESUMPTION_ONLY"}),
+        triggers=("RESUMPTION_CONFIRMED",),
+        guards=("G12_RESUMPTION_ONLY_ACCEPTED", "G14_FRESHNESS_CHECKED", "G20_WITHIN_TIMEBOX"),
+        guard_text=(
+            "`G12_RESUMPTION_ONLY_ACCEPTED`, `G14_FRESHNESS_CHECKED`, `G20_WITHIN_TIMEBOX`"
+        ),
+        targets=("EXECUTION",),
+        records="Продолжение, версия, действия, срок, ресурсы",
+        confirmation="Да, явно; полной переоценки неизменённого досье нет",
+        command="ConsumeDecisionIntent",
+    ),
+    _rule(
+        "R46",
+        "03 v2.1 §8 строка 19",
+        states={"REVIEW_CONDITION_HANDLING"},
+        triggers=("TR_REVIEW_REPLAN_MATERIAL",),
+        guards=("G21_REVIEW_RESOLVED",),
+        guard_text="`G21_REVIEW_RESOLVED`; изменение материально",
+        targets=("REVALIDATION_REQUIRED",),
+        records="Решение, изменение и точка возврата",
+        confirmation="Да",
+        command="RecordConditionOutcome",
+    ),
+    _rule(
+        "R47",
+        "03 v2.1 §8 строка 20",
+        states={"REVIEW_CONDITION_HANDLING"},
+        triggers=("TR_REVIEW_CLOSE_STOP_OR_INCONCLUSIVE",),
+        guards=("G22_STOP_JUSTIFIED",),
+        guard_text="Для stop `G22_STOP_JUSTIFIED`; данные достаточны для честного Closure",
+        targets=("EXPERIMENT_CLOSURE",),
+        records="Выбор, данные, предварительный зачёт",
+        confirmation="Да",
+        command="RecordConditionOutcome",
+    ),
+    _rule(
+        "R48",
+        "03 v2.1 §8 строка 21",
+        states={"EXPERIMENT_CLOSURE"},
+        triggers=("TR_UNRECORDED_EVIDENCE_FOUND",),
+        guard_text="Нового внешнего действия не требуется",
+        targets=("EVIDENCE_COLLECTION",),
+        records="Свидетельство и причина возврата",
+        confirmation="Только для личных/чувствительных данных",
+        command="RecordEvidence",
+    ),
+)
+
+
+#: `03 v2.1` §9 — ожидания, таймауты и актуальность, 16 правил.
+_SECTION_9: tuple[Rule, ...] = (
+    _rule(
+        "R49",
+        "03 v2.1 §9 строка 1",
+        states=ACTIVE_STATES,
+        triggers=("USER_WAIT_24H",),
+        guard_text="Блокирующего ответа нет 24 часа",
+        kind=OutcomeKind.SELF_TRANSITION,
+        records="Запрос и единственное напоминание",
+        confirmation="Нет",
+        command="FireTimer",
+        notes="«Активное состояние, ожидающее Кирилла» — ожидание проверяет guard строки",
+    ),
+    _rule(
+        "R50",
+        "03 v2.1 §9 строка 2",
+        states=ACTIVE_STATES,
+        triggers=("USER_WAIT_72H",),
+        guard_text="Ответа нет 72 часа",
+        targets=("PAUSED_USER",),
+        records="Причина, запрос, напоминание, состояние возврата",
+        confirmation="Нет; молчание не согласие",
+        command="FireTimer",
+    ),
+    _rule(
+        "R51",
+        "03 v2.1 §9 строка 3",
+        states={"USER_ACCEPTANCE"},
+        triggers=("USER_DEFERRED",),
+        guard_text="Есть явная отсрочка и дата/условие",
+        targets=("PAUSED_USER",),
+        records="Условие, дата, причина, состояние возврата",
+        confirmation="Да",
+        command="ConsumeDecisionIntent",
+    ),
+    _rule(
+        "R52",
+        "03 v2.1 §9 строка 4",
+        states={"PAUSED_USER"},
+        triggers=("TR_USER_RESPONSE_RECEIVED",),
+        guards=("G14_FRESHNESS_CHECKED",),
+        guard_text=("`G14_FRESHNESS_CHECKED`; нет материального изменения/потери актуальности"),
+        targets=tuple(sorted(ACTIVE_STATES)),
+        routing=RETURN_STATE,
+        records="Ответ, freshness check, действующие подтверждения",
+        confirmation="Да, если ответ содержит решение",
+        command="ResumeFromPause",
+        notes="Цель — зафиксированное состояние возврата паузы, не выбор вызывающей стороны",
+    ),
+    _rule(
+        "R53",
+        "03 v2.1 §9 строка 5",
+        states={"PAUSED_USER"},
+        triggers=("MATERIAL_CHANGE_DETECTED",),
+        guard_text="Freshness check выявил изменение",
+        targets=("REVALIDATION_REQUIRED",),
+        records="Изменение, аннулированные гейты",
+        confirmation="Нет на остановку",
+        command="DetectMaterialChange",
+    ),
+    _rule(
+        "R54",
+        "03 v2.1 §9 строка 6",
+        states={"PAUSED_USER"},
+        qualifier=RETURN_BEFORE_PLANNING,
+        triggers=("RELEVANCE_LOST",),
+        guards=("G27_PRE_EXPERIMENT_DISMISSIBLE",),
+        guard_text="`G27_PRE_EXPERIMENT_DISMISSIBLE`",
+        kind=OutcomeKind.ADMINISTRATIVE_DISPOSITION,
+        records=_ADMIN_RECORD,
+        confirmation="Да, если зависит от выбора Кирилла",
+        command="DismissPreExperiment",
+        notes=(
+            "Административная обработка завершена с disposition `PRE_EXPERIMENT_DISMISSED`;"
+            " новое состояние/статус не создаются"
+        ),
+    ),
+    _rule(
+        "R55",
+        "03 v2.1 §9 строка 7",
+        states={"PAUSED_USER"},
+        qualifier=AFTER_PLANNING,
+        triggers=("RELEVANCE_LOST",),
+        guard_text="Потеря актуальности подтверждена",
+        targets=("EXPERIMENT_CLOSURE",),
+        records="Основание, действие/его отсутствие, обязательства",
+        confirmation="Да для личного решения",
+        command="RecordRelevanceOutcome",
+    ),
+    _rule(
+        "R56",
+        "03 v2.1 §9 строка 8",
+        states={"EVIDENCE_COLLECTION", "REVIEW_CONDITION_HANDLING"},
+        triggers=("EXTERNAL_WAIT_STARTED",),
+        guard_text="Зависимость, срок и ожидаемое доказательство определены",
+        targets=("PAUSED_EXTERNAL",),
+        records="Зависимость, контрольный срок, 14-дневный предел, возврат",
+        confirmation="Да, если ожидание заменяет принятый шаг",
+        command="StartExternalWait",
+    ),
+    _rule(
+        "R57",
+        "03 v2.1 §9 строка 9",
+        states={"PAUSED_EXTERNAL"},
+        qualifier=OPERATIONAL_WAIT,
+        triggers=("EXTERNAL_RESPONSE_RECEIVED",),
+        guards=("G14_FRESHNESS_CHECKED",),
+        guard_text=(
+            "`G14_FRESHNESS_CHECKED`; ответ относится к текущему эксперименту; день 14 не достигнут"
+        ),
+        targets=("EVIDENCE_COLLECTION",),
+        records="Ответ, источник, дата, актуальность, остаток срока",
+        confirmation="Нет для регистрации; да перед новым действием",
+        command="RecordExternalResponse",
+    ),
+    _rule(
+        "R58",
+        "03 v2.1 §9 строка 10",
+        states={"PAUSED_EXTERNAL"},
+        qualifier=OPERATIONAL_WAIT,
+        triggers=("EXTERNAL_CONTROL_DEADLINE_REACHED",),
+        guard_text="Наступил контрольный срок",
+        targets=("REVIEW_CONDITION_HANDLING",),
+        records="Таймаут, данные, остаток срока и ресурсов",
+        confirmation="Нет на переход; да для дальнейшего решения",
+        command="FireTimer",
+    ),
+    _rule(
+        "R59",
+        "03 v2.1 §9 строка 11",
+        states={"DECISION_UPDATE"},
+        triggers=("DECISION_DEFERRED_BY_USER",),
+        guard_text="Есть условие, крайняя дата, ответственный, действие и fallback",
+        targets=("PAUSED_USER",),
+        records="Пять параметров и возврат `DECISION_UPDATE`",
+        confirmation="Да",
+        command="CommitDecisionUpdate",
+    ),
+    _rule(
+        "R60",
+        "03 v2.1 §9 строка 12",
+        states={"DECISION_UPDATE"},
+        triggers=("DECISION_DEFERRED_BY_EXTERNAL",),
+        guard_text="Те же пять параметров",
+        targets=("PAUSED_EXTERNAL",),
+        records="Пять параметров, тип ожидания `DEFERRED_DECISION`, возврат `DECISION_UPDATE`",
+        confirmation="Да",
+        command="CommitDecisionUpdate",
+    ),
+    _rule(
+        "R61",
+        "03 v2.1 §9 строка 13",
+        states={"PAUSED_USER", "PAUSED_EXTERNAL"},
+        qualifier=DEFERRED_DECISION,
+        triggers=("TR_DEFERRED_CONDITION_MET",),
+        guards=("G14_FRESHNESS_CHECKED",),
+        guard_text="`G14_FRESHNESS_CHECKED`; условие проверяемо",
+        targets=("DECISION_UPDATE",),
+        records="Доказательство и варианты",
+        confirmation="Да для итогового решения",
+        command="ResumeFromPause",
+    ),
+    _rule(
+        "R62",
+        "03 v2.1 §9 строка 14",
+        states={"PAUSED_USER", "PAUSED_EXTERNAL"},
+        qualifier=DEFERRED_DECISION,
+        triggers=("DEFERRED_DECISION_DEADLINE_REACHED",),
+        guard_text="Крайняя дата наступила",
+        targets=("DECISION_UPDATE",),
+        records="Ненаступление условия и заранее заданный fallback",
+        confirmation="Да для фиксации решения",
+        command="FireTimer",
+    ),
+    _rule(
+        "R63",
+        "03 v2.1 §9 строка 15",
+        states=PRE_PLANNING_STATES,
+        qualifier=BEFORE_PLANNING,
+        triggers=("RELEVANCE_LOST",),
+        guards=("G27_PRE_EXPERIMENT_DISMISSIBLE",),
+        guard_text="`G27_PRE_EXPERIMENT_DISMISSIBLE`",
+        kind=OutcomeKind.ADMINISTRATIVE_DISPOSITION,
+        records=_ADMIN_RECORD,
+        confirmation="Да, если зависит от решения Кирилла",
+        command="DismissPreExperiment",
+        notes=(
+            "Административная обработка завершена с disposition `PRE_EXPERIMENT_DISMISSED`;"
+            " новое состояние/статус не создаются"
+        ),
+    ),
+    _rule(
+        "R64",
+        "03 v2.1 §9 строка 16",
+        states=NON_TERMINAL_STATES,
+        excluded_states=frozenset({"PAUSED_USER"}),
+        qualifier=AFTER_PLANNING,
+        triggers=("RELEVANCE_LOST",),
+        guard_text="Потеря подтверждена; целевое состояние вычислено routing policy §9.1",
+        targets=("EVIDENCE_COLLECTION", "EXPERIMENT_CLOSURE"),
+        routing=UNRECORDED_DATA,
+        records=(
+            "Основание, дата, действия, данные, обязательства; вычисленная цель, значение"
+            " предиката и прочитанные авторитетные записи"
+        ),
+        confirmation="Да, если зависит от решения Кирилла",
+        command="RecordRelevanceOutcome",
+        notes="`PAUSED_USER` исключено: его называет поимённо §9 строка 7 (R55)",
+    ),
+)
+
+
+#: `03 v2.1` §10.1 — подготовка, 6 правил.
+_SECTION_10_1: tuple[Rule, ...] = (
+    _rule(
+        "R65",
+        "03 v2.1 §10.1 строка 1",
+        states=PREPARATION_STATES,
+        triggers=("PREPARATION_BUDGET_CHECK",),
+        guard_text="Учтено 45 минут активной подготовки",
+        kind=OutcomeKind.SELF_TRANSITION,
+        records=(
+            "Вероятность завершения, выбранная глубина, удалённые улучшения, предлагаемое"
+            " сужение scope"
+        ),
+        confirmation="Нет на проверку; да на изменение scope",
+        command="FireTimer",
+        notes="«Любое подготовительное состояние до первого `USER_ACCEPTANCE`»",
+    ),
+    _rule(
+        "R66",
+        "03 v2.1 §10.1 строка 2",
+        states=PREPARATION_STATES,
+        triggers=("PREPARATION_LIMIT_REACHED",),
+        guard_text="Учтено 60 минут подготовки",
+        kind=OutcomeKind.SELF_TRANSITION,
+        records="Время, лучший вариант, пробелы, влияние и варианты",
+        confirmation="Нет на остановку; да на дополнительное время",
+        command="FireTimer",
+        notes="«То же состояние; подготовка приостановлена»",
+    ),
+    _rule(
+        "R67",
+        "03 v2.1 §10.1 строка 3",
+        states=PREPARATION_STATES,
+        qualifier=PREPARATION_SUSPENDED,
+        triggers=("ADDITIONAL_TIME_APPROVED",),
+        guard_text="Кирилл указал конкретный дополнительный объём времени",
+        kind=OutcomeKind.SELF_TRANSITION,
+        records="Объём, назначение и новый контрольный момент",
+        confirmation="Да",
+        command="GrantAdditionalTime",
+    ),
+    _rule(
+        "R68",
+        "03 v2.1 §10.1 строка 4",
+        states=PREPARATION_STATES,
+        qualifier=PREPARATION_SUSPENDED,
+        triggers=("TR_SCOPE_NARROWED_OR_DATA_ADDED",),
+        guard_text="Определена материальность",
+        targets=("REWORK_REQUIRED", "REVALIDATION_REQUIRED"),
+        routing=MATERIALITY,
+        records="Решение, данные, материальность и маршрут",
+        confirmation="Да",
+        command="NarrowScopeOrAddData",
+    ),
+    _rule(
+        "R69",
+        "03 v2.1 §10.1 строка 5",
+        states=PREPARATION_STATES,
+        qualifier=SUSPENDED_BEFORE_PLANNING,
+        triggers=("PRE_EXPERIMENT_DISMISSED",),
+        guards=("G27_PRE_EXPERIMENT_DISMISSIBLE",),
+        guard_text="`G27_PRE_EXPERIMENT_DISMISSIBLE`",
+        kind=OutcomeKind.ADMINISTRATIVE_DISPOSITION,
+        records=_ADMIN_RECORD,
+        confirmation="Да",
+        command="DismissPreExperiment",
+        notes="`PRE_EXPERIMENT_DISMISSED` по явному прекращению Кирилла",
+    ),
+    _rule(
+        "R70",
+        "03 v2.1 §10.1 строка 6",
+        states=PREPARATION_STATES,
+        qualifier=SUSPENDED_AFTER_PLANNING,
+        triggers=("TR_USER_CLOSES_CASE",),
+        guard_text="Решение явно зафиксировано",
+        targets=("EXPERIMENT_CLOSURE",),
+        records="Причина, время и отсутствие/наличие действия",
+        confirmation="Да",
+        command="CloseCaseByUser",
+    ),
+)
+
+
+#: `03 v2.1` §10.2 — нагрузка и расходы, 4 правила.
+_SECTION_10_2: tuple[Rule, ...] = (
+    _rule(
+        "R71",
+        "03 v2.1 §10.2 строка 1",
+        states={"EXECUTION"},
+        triggers=("USER_LOAD_LIMIT_REACHED",),
+        guard_text="Учтено 5 часов внешних действий за неделю",
+        kind=OutcomeKind.SELF_TRANSITION,
+        records="Нагрузка, остаток плана, польза и варианты",
+        confirmation="Нет на остановку",
+        command="RecordWorkloadOutcome",
+        notes="«`EXECUTION`; новые действия приостановлены»",
+    ),
+    _rule(
+        "R72",
+        "03 v2.1 §10.2 строка 2",
+        states={"EXECUTION"},
+        qualifier=WORKLOAD_SUSPENDED,
+        triggers=("TR_WORKLOAD_LIMIT_NOT_EXTENDED",),
+        guard_text="Без превышения план не продолжается",
+        targets=("EVIDENCE_COLLECTION",),
+        records="Решение, выполненные/пропущенные действия и влияние на сигнал",
+        confirmation="Да",
+        command="RecordWorkloadOutcome",
+    ),
+    _rule(
+        "R73",
+        "03 v2.1 §10.2 строка 3",
+        states={"EXECUTION"},
+        qualifier=WORKLOAD_SUSPENDED,
+        triggers=("TR_WORKLOAD_EXCESS_APPROVED",),
+        guard_text="Дополнительная нагрузка конкретна; изменение материально",
+        targets=("REVALIDATION_REQUIRED",),
+        records="Объём, основание, риск и подтверждение",
+        confirmation="Да; затем три гейта",
+        command="RecordWorkloadOutcome",
+    ),
+    _rule(
+        "R74",
+        "03 v2.1 §10.2 строка 4",
+        states={"EXECUTION"},
+        triggers=("UNAPPROVED_EXPENSE_DETECTED",),
+        guard_text="`G10_EXPENSE_AUTHORIZED` не выполнен",
+        kind=OutcomeKind.SELF_TRANSITION,
+        records="Сумма, назначение, отсутствие подтверждения и отмена",
+        confirmation="Нет на блокировку; да до возможного расхода",
+        command="BlockUnapprovedExpense",
+        notes="«`EXECUTION`; расход и связанное действие блокированы»",
+    ),
+)
+
+
+#: `03 v2.1` §10.3 — необратимый предел, 2 правила.
+_SECTION_10_3: tuple[Rule, ...] = (
+    _rule(
+        "R75",
+        "03 v2.1 §10.3 строка 1",
+        states=NON_TERMINAL_STATES - CLOSING_STATES,
+        qualifier=AFTER_FIRST_START,
+        triggers=("DAY_14_REACHED",),
+        guard_text="Наступил абсолютный deadline от неизменяемого `experiment_started_at`",
+        targets=("EVIDENCE_COLLECTION",),
+        records=(
+            "Старт и deadline, запрет новых действий, доступные/ожидаемые данные и обязательства"
+        ),
+        confirmation="Нет на остановку",
+        command="FireTimer",
+        notes="«Любое нетерминальное состояние начатого эксперимента, кроме закрывающих»",
+    ),
+    _rule(
+        "R76",
+        "03 v2.1 §10.3 строка 2",
+        states=CLOSING_STATES,
+        triggers=("DAY_14_REACHED",),
+        guard_text="Наступил абсолютный deadline",
+        kind=OutcomeKind.SELF_TRANSITION,
+        records="Дата, данные, недостающий сигнал, обязательства и маршрут завершения",
+        confirmation="Нет",
+        command="FireTimer",
+        notes="«Текущее закрывающее состояние сохраняется; новые внешние действия запрещены»",
+    ),
+)
+
+
+#: `03 v2.1` §16.1 — поздний внешний ответ, 2 правила.
+_SECTION_16_1: tuple[Rule, ...] = (
+    _rule(
+        "R77",
+        "03 v2.1 §16.1 строка 1",
+        states=TERMINAL_STATES,
+        triggers=("LATE_EXTERNAL_RESPONSE_RECEIVED",),
+        guards=("G26_LATE_EVIDENCE_ONLY",),
+        guard_text="`G26_LATE_EVIDENCE_ONLY`",
+        kind=OutcomeKind.TERMINAL_ANNOTATION,
+        records="Новая версия late evidence, источник, дата, связь с кейсом; запрет пересчёта",
+        confirmation="Нет для регистрации",
+        command="RegisterLateEvidence",
+        notes="«То же терминальное состояние»: ни статуса, ни пересчёта зачёта (`PLS-038`)",
+    ),
+    _rule(
+        "R78",
+        "03 v2.1 §16.1 строка 2",
+        states=TERMINAL_STATES,
+        triggers=("TR_LATE_RESPONSE_REQUIRES_NEW_CASE",),
+        guard_text="Ответ зарегистрирован как late evidence; старый статус неизменен",
+        kind=OutcomeKind.LINKED_CASE_CREATION,
+        records="Late evidence, ссылка между кейсами, новый вопрос и новый baseline",
+        confirmation="Да для запуска нового кейса",
+        command="CreateLinkedCase",
+        creates_case=True,
+        notes=(
+            "Старый кейс не изменяется; новый связанный кейс создаётся отдельно через"
+            " `CASE_SUBMITTED` (`PLS-053`)"
+        ),
+    ),
+)
+
+RULE_CATALOG: tuple[Rule, ...] = (
+    _SECTION_7
+    + _SECTION_8
+    + _SECTION_9
+    + _SECTION_10_1
+    + _SECTION_10_2
+    + _SECTION_10_3
+    + _SECTION_16_1
+)
+
+RULES_BY_ID: dict[str, Rule] = {rule.id: rule for rule in RULE_CATALOG}
+
+#: Rule counts per source table, exactly as `17 v0.3` §1.3 states them.
+SECTION_COUNTS: dict[str, int] = {
+    "03 §7": len(_SECTION_7),
+    "03 §8": len(_SECTION_8),
+    "03 §9": len(_SECTION_9),
+    "03 §10.1": len(_SECTION_10_1),
+    "03 §10.2": len(_SECTION_10_2),
+    "03 §10.3": len(_SECTION_10_3),
+    "03 §16.1": len(_SECTION_16_1),
+}
+
+
+def rules_for_state(state: str) -> tuple[Rule, ...]:
+    """Every rule whose source states admit `state`, exclusions applied."""
+    return tuple(
+        rule
+        for rule in RULE_CATALOG
+        if state in rule.source_states and state not in rule.excluded_states
+    )
