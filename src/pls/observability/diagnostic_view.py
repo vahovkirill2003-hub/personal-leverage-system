@@ -304,9 +304,7 @@ def render(diagnostic: CaseDiagnostic) -> str:
             f"  entered at   {hold.entered_at}",
             f"  reason       {hold.reason_payload}",
         ]
-        if hold.reason_missing:
-            pass
-        elif hold.recovery_events:
+        if hold.recovery_events:
             lines.append("  recovery commands in this episode:")
             lines += [
                 f"    {occurred}  {kind}  {payload or ''}".rstrip()

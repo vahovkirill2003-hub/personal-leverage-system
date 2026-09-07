@@ -13,6 +13,7 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
+from dataclasses import replace
 from pathlib import Path
 from uuid import UUID
 
@@ -29,7 +30,13 @@ from pls.event_ledger import (
 )
 from pls.ids import uuid7
 from pls.observability import diagnostic_view, invariant_monitor
-from pls.observability.diagnostic_view import CaseNotFound, read_case, render
+from pls.observability.diagnostic_view import (
+    CaseDiagnostic,
+    CaseNotFound,
+    read_case,
+    render,
+)
+from pls.state_machine import load_case_facts
 from pls.state_machine.hold import (
     DivergenceCode,
     enter_diagnostic_hold,
@@ -397,6 +404,43 @@ def test_an_active_hold_without_a_reason_is_shown_as_damage(
     assert report.hold.active is True
     assert report.hold.reason_missing is True
     assert "DIAGNOSTIC HOLD — active, REASON MISSING" in text
+
+
+def test_a_dangling_reason_event_is_shown_as_damage(migrated_database: str) -> None:
+    """The dangling half of the same branch, exercised directly.
+
+    A `reason_event_id` pointing at no event cannot be produced through any
+    supported write: `fk_case_reason_event` (migration 0003) is an immediate,
+    non-deferrable foreign key to `event`, and `trg_event_append_only` refuses
+    UPDATE and DELETE on `event`, so the referenced row can neither be missed at
+    write time nor removed afterwards. The branch is therefore defensive, and
+    the state it defends against is unreachable from the database side. It is
+    still worth a test: what is asserted is that _read_hold renders the case as
+    damage rather than as a hold with a blank reason, and that is a property of
+    this code, provable by handing it facts the schema will not produce.
+    """
+    setup = psycopg.connect(migrated_database)
+    case_id = seed_case(setup)
+    setup.commit()
+
+    absent_event = uuid7()
+    try:
+        with setup.cursor() as cursor:
+            facts = load_case_facts(cursor, case_id, lock=False)
+            damaged = replace(facts, diagnostic_hold=True, reason_event_id=absent_event)
+            hold = diagnostic_view._read_hold(cursor, damaged)
+    finally:
+        setup.rollback()
+        setup.close()
+
+    assert hold.active is True
+    assert hold.reason_missing is True
+    assert hold.reason_event_id == absent_event
+    assert hold.reason_event_type is None
+
+    text = render(CaseDiagnostic(facts=damaged, hold=hold, divergences=()))
+    assert "DIAGNOSTIC HOLD — active, REASON MISSING" in text
+    assert str(absent_event) in text
 
 
 def test_an_absent_case_is_reported_without_writing(migrated_database: str) -> None:
