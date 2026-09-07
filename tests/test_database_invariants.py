@@ -574,3 +574,120 @@ def test_tb04a_command_receipt_is_domain_wide_and_web_has_no_access(
         assert db.execute(
             "SELECT has_table_privilege('pls_worker', 'command_receipt', %s)", (privilege,)
         ).fetchone() == (expected,), f"pls_worker {privilege} on command_receipt must be {expected}"
+
+
+def test_tb11_pls_monitor_holds_exactly_two_write_privileges(db: psycopg.Connection) -> None:
+    """`PLS-074`: the monitor reads everything and writes exactly twice.
+
+    Proved by privilege, not by convention: a monitor that could write anywhere
+    else would be a second worker, and the separation `20` §2.2 п. 2 relies on
+    would be nominal.
+    """
+    assert db.execute(
+        "SELECT has_table_privilege('pls_monitor', 'event', 'INSERT')"
+    ).fetchone() == (True,)
+    for column in ("diagnostic_hold", "reason_event_id"):
+        assert db.execute(
+            "SELECT has_column_privilege('pls_monitor', 'case_record', %s, 'UPDATE')",
+            (column,),
+        ).fetchone() == (True,), f"the monitor must be able to set {column}"
+
+    # Every other column of `case_record` stays out of reach: a table-wide
+    # UPDATE would let the monitor advance a case, which is not its job.
+    for column in ("current_state", "current_status", "case_version", "terminal_locked_at"):
+        assert db.execute(
+            "SELECT has_column_privilege('pls_monitor', 'case_record', %s, 'UPDATE')",
+            (column,),
+        ).fetchone() == (False,), f"the monitor must not be able to write {column}"
+
+    for table in ("state_transition", "gate_record", "consent", "expense", "command_receipt"):
+        for privilege in ("INSERT", "UPDATE", "DELETE"):
+            assert db.execute(
+                "SELECT has_table_privilege('pls_monitor', %s, %s)", (table, privilege)
+            ).fetchone() == (False,), f"pls_monitor must hold no {privilege} on {table}"
+        assert db.execute(
+            "SELECT has_table_privilege('pls_monitor', %s, 'SELECT')", (table,)
+        ).fetchone() == (True,), f"pls_monitor must be able to read {table}"
+
+    assert db.execute(
+        "SELECT has_table_privilege('pls_monitor', 'event', 'DELETE')"
+    ).fetchone() == (False,)
+
+
+def test_tb11_a_compromised_worker_cannot_disable_the_monitor(db: psycopg.Connection) -> None:
+    """`20` §2.2 п. 2: the worker can neither silence the monitor nor take its role.
+
+    Two shapes of attack, and they need different assertions. Role and trigger
+    tampering is refused outright. A REVOKE is not: PostgreSQL revokes only the
+    grants the current role itself made, so the statement succeeds while doing
+    nothing. Asserting an error there would test the wrong thing — what matters
+    is that the monitor still holds its privileges afterwards, so that is what
+    is asserted.
+    """
+    refused = (
+        "GRANT pls_monitor TO pls_worker",
+        "ALTER ROLE pls_monitor NOLOGIN",
+        "DROP ROLE pls_monitor",
+        "ALTER TABLE case_record DISABLE TRIGGER trg_case_update_guard",
+        "DROP TRIGGER trg_case_update_guard ON case_record",
+    )
+    ineffective = (
+        "REVOKE INSERT ON TABLE event FROM pls_monitor",
+        "REVOKE SELECT ON TABLE case_record FROM pls_monitor",
+        "REVOKE UPDATE (diagnostic_hold) ON TABLE case_record FROM pls_monitor",
+    )
+
+    db.execute("SET ROLE pls_worker")
+    try:
+        for sql in refused:
+            rejects(db, sql)
+        for sql in ineffective:
+            db.execute(sql)
+    finally:
+        db.execute("RESET ROLE")
+
+    assert db.execute("SELECT count(*) FROM pg_roles WHERE rolname = 'pls_monitor'").fetchone() == (
+        1,
+    ), "the worker removed the monitor role"
+    assert db.execute(
+        "SELECT has_table_privilege('pls_monitor', 'event', 'INSERT')"
+    ).fetchone() == (True,), "the worker revoked the monitor's ability to raise an event"
+    assert db.execute(
+        "SELECT has_table_privilege('pls_monitor', 'case_record', 'SELECT')"
+    ).fetchone() == (True,), "the worker blinded the monitor"
+    assert db.execute(
+        "SELECT has_column_privilege('pls_monitor', 'case_record', 'diagnostic_hold', 'UPDATE')"
+    ).fetchone() == (True,), "the worker took away the monitor's ability to set a hold"
+
+
+def test_tb11_monitor_role_can_set_a_hold_and_nothing_more(db: psycopg.Connection) -> None:
+    """The two privileges are enough for the monitor's whole job, and only it."""
+    case_id = uid(401)
+    insert_case(db, case_id)
+    event_id = uid(402)
+    db.execute("SET ROLE pls_monitor")
+    try:
+        db.execute(
+            """
+            INSERT INTO event (id, case_id, type, actor_type, actor_id, occurred_at)
+            VALUES (%s, %s, 'DIAGNOSTIC_HOLD_ENTERED', 'system', 'invariant-monitor', now())
+            """,
+            (event_id, case_id),
+        )
+        db.execute(
+            "UPDATE case_record SET diagnostic_hold = true, reason_event_id = %s WHERE id = %s",
+            (event_id, case_id),
+        )
+        rejects(
+            db,
+            "UPDATE case_record SET current_state = 'EVIDENCE_COLLECTION' WHERE id = %s",
+            (case_id,),
+        )
+        rejects(db, "UPDATE case_record SET case_version = 99 WHERE id = %s", (case_id,))
+        rejects(db, "DELETE FROM event WHERE id = %s", (event_id,))
+    finally:
+        db.execute("RESET ROLE")
+
+    assert db.execute(
+        "SELECT diagnostic_hold, case_version FROM case_record WHERE id = %s", (case_id,)
+    ).fetchone() == (True, 0)
