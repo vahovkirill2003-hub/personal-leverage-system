@@ -6,12 +6,20 @@ database. This module is the first half of that instruction; the second half is
 enforced rather than trusted.
 
 **Read-only is a property of the transaction, not of the caller's manners.**
-Every read here runs inside `SET TRANSACTION READ ONLY`, so PostgreSQL refuses
-any write for its duration — including writes the connecting role is otherwise
+Every read runs inside `REPEATABLE READ, READ ONLY`, so PostgreSQL refuses any
+write for its duration — including writes the connecting role is otherwise
 entitled to make. That matters because the role with the broadest read access
 in this system, `pls_monitor`, also holds two write privileges (`PLS-074`,
 `PLS-076`): a viewer that merely *chose* not to use them would be relying on
 code discipline for a property the architecture states flatly.
+
+**The isolation level is half the contract, and the half that is easy to
+forget.** `READ ONLY` alone leaves the default `READ COMMITTED`, under which
+each statement takes a fresh snapshot: the case row could be read before a
+recovery command commits and the divergence scan after it, and the report would
+describe a case that never existed in that combination. A diagnostic view whose
+sections disagree with each other is worse than none, because the operator acts
+on it. `REPEATABLE READ` fixes one snapshot for the whole report.
 
 The composition follows §13.4 exactly: case snapshot, recent events, active
 timers, pending outbox, gate records on their exact revision, open intents and
@@ -38,14 +46,35 @@ RECENT_EVENTS = 20
 
 
 class CaseNotFound(LookupError):
-    """The requested case does not exist; nothing was read and nothing written."""
+    """The requested case does not exist; nothing was read and nothing written.
+
+    Raised only for an absent row. Access, connection and programming errors
+    keep their own types: reporting "no such case" for a permission failure
+    would send the operator looking for the wrong problem.
+    """
+
+
+class ViewConnectionMisuse(RuntimeError):
+    """`read_case` was handed a connection with a transaction already open.
+
+    The isolation level must be set before the transaction's first data
+    statement, so a transaction already in flight cannot be given the snapshot
+    this view depends on. Refused rather than silently downgraded.
+    """
 
 
 @dataclass(frozen=True)
 class HoldView:
-    """The current hold and the reason event it points at (`17 v0.3` §5)."""
+    """The current hold and the reason event it points at (`17 v0.3` §5).
+
+    `active` reflects `case_record.diagnostic_hold` and nothing else. A hold
+    whose `reason_event_id` is missing or dangling is shown as active with the
+    reason called out as absent: that combination is itself damage, and a view
+    that rendered it as "no hold" would hide exactly what it exists to surface.
+    """
 
     active: bool
+    reason_missing: bool = False
     reason_event_id: UUID | None = None
     reason_event_type: str | None = None
     reason_payload: str | None = None
@@ -78,19 +107,28 @@ def _rows(cursor: psycopg.Cursor, sql: str, params: tuple[object, ...]) -> list[
 def read_case(connection: psycopg.Connection, case_id: UUID) -> CaseDiagnostic:
     """Collect the §13.4 report for one case, inside a read-only transaction.
 
-    The transaction is declared read-only before anything is read, so the whole
-    report is taken from one consistent snapshot **and** no statement issued
-    while assembling it can write, whatever privileges the role carries.
+    The transaction is `REPEATABLE READ, READ ONLY`: one snapshot for the whole
+    report, and no statement issued while assembling it can write, whatever
+    privileges the role carries.
     """
+    if connection.info.transaction_status != psycopg.pq.TransactionStatus.IDLE:
+        raise ViewConnectionMisuse(
+            "read_case sets the isolation level for its own transaction and cannot"
+            " join one already in flight"
+        )
+
     with connection.transaction():
         with connection.cursor() as cursor:
-            cursor.execute("SET TRANSACTION READ ONLY")
+            cursor.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
 
-            try:
-                facts = load_case_facts(cursor, case_id, lock=False)
-            except Exception as error:  # the loader raises for an absent case
-                raise CaseNotFound(f"case {case_id} does not exist") from error
+            # Existence is established by its own query rather than by catching
+            # whatever the loader raises: only an absent row is CaseNotFound,
+            # and every other failure keeps its own type.
+            cursor.execute("SELECT 1 FROM case_record WHERE id = %s", (case_id,))
+            if cursor.fetchone() is None:
+                raise CaseNotFound(f"case {case_id} does not exist")
 
+            facts = load_case_facts(cursor, case_id, lock=False)
             hold = _read_hold(cursor, facts)
             divergences = tuple(scan(cursor, case_id))
 
@@ -193,15 +231,23 @@ def _read_hold(cursor: psycopg.Cursor, facts: CaseFacts) -> HoldView:
     causation to the reason event, exactly as the exit gate matches them, so the
     view and the gate cannot disagree about what has been done so far.
     """
-    if not facts.diagnostic_hold or facts.reason_event_id is None:
+    if not facts.diagnostic_hold:
         return HoldView(active=False)
+
+    if facts.reason_event_id is None:
+        # `17 v0.3` §5 makes the reason mandatory, so its absence on an active
+        # hold is damage. Show both facts; do not let the missing half erase the
+        # half that is present.
+        return HoldView(active=True, reason_missing=True)
 
     cursor.execute(
         "SELECT type, payload_ref, occurred_at FROM event WHERE id = %s",
         (facts.reason_event_id,),
     )
     row = cursor.fetchone()
-    reason_type, payload, entered_at = row if row is not None else (None, None, None)
+    if row is None:
+        return HoldView(active=True, reason_missing=True, reason_event_id=facts.reason_event_id)
+    reason_type, payload, entered_at = row
 
     recovery = tuple(
         _rows(
@@ -244,14 +290,24 @@ def render(diagnostic: CaseDiagnostic) -> str:
     ]
 
     hold = diagnostic.hold
-    if hold.active:
+    if hold.active and hold.reason_missing:
+        lines += [
+            "DIAGNOSTIC HOLD — active, REASON MISSING",
+            f"  reason event {hold.reason_event_id or '-'}"
+            "  (absent or dangling — `17 v0.3` §5 requires one)",
+            "  this combination is itself damage: the hold stands and its basis"
+            " cannot be read",
+        ]
+    elif hold.active:
         lines += [
             "DIAGNOSTIC HOLD — active",
             f"  reason event {hold.reason_event_id} ({hold.reason_event_type})",
             f"  entered at   {hold.entered_at}",
             f"  reason       {hold.reason_payload}",
         ]
-        if hold.recovery_events:
+        if hold.reason_missing:
+            pass
+        elif hold.recovery_events:
             lines.append("  recovery commands in this episode:")
             lines += [
                 f"    {occurred}  {kind}  {payload or ''}".rstrip()
@@ -324,6 +380,7 @@ __all__ = [
     "CaseDiagnostic",
     "CaseNotFound",
     "HoldView",
+    "ViewConnectionMisuse",
     "read_case",
     "render",
 ]

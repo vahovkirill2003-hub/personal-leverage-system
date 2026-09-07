@@ -28,7 +28,7 @@ from pls.event_ledger import (
     append_state_transition,
 )
 from pls.ids import uuid7
-from pls.observability import invariant_monitor
+from pls.observability import diagnostic_view, invariant_monitor
 from pls.observability.diagnostic_view import CaseNotFound, read_case, render
 from pls.state_machine.hold import (
     DivergenceCode,
@@ -249,14 +249,17 @@ def test_viewing_changes_nothing(migrated_database: str) -> None:
 
 
 def test_the_view_refuses_the_writes_its_role_is_otherwise_allowed(
-    migrated_database: str,
+    migrated_database: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Read-only belongs to the transaction, not to the caller's manners.
+    """Read-only belongs to the transaction the view opens, not to the caller.
 
-    Under `pls_monitor` both statements below are permitted by privilege — that
-    is exactly what `PLS-074` and `PLS-076` grant. Inside the view's read-only
-    transaction PostgreSQL refuses them anyway, which is the property
-    architecture §13.4 states and `21` §4 п. 1 depends on.
+    The write is attempted **inside a real `read_case` call**, by wrapping the
+    scan the view runs partway through assembling the report. A test that opened
+    its own read-only transaction would prove that read-only transactions are
+    read-only; this one fails if the guarantee is removed from the view.
+
+    Under `pls_monitor` both statements are permitted by privilege — that is what
+    `PLS-074` and `PLS-076` grant, asserted here before being refused.
     """
     setup = psycopg.connect(migrated_database)
     case_id = seed_case(setup)
@@ -264,7 +267,6 @@ def test_the_view_refuses_the_writes_its_role_is_otherwise_allowed(
 
     operator = operator_connection(migrated_database)
     try:
-        # The privileges are real: assert them before proving they cannot be used.
         with operator.cursor() as cursor:
             assert cursor.execute(
                 "SELECT has_table_privilege('pls_monitor', 'event', 'INSERT')"
@@ -275,25 +277,126 @@ def test_the_view_refuses_the_writes_its_role_is_otherwise_allowed(
             ).fetchone() == (True,)
         operator.rollback()
 
-        for sql, params in (
+        attempts = (
             (
                 "INSERT INTO event (id, case_id, type, actor_type, occurred_at)"
                 " VALUES (%s, %s, 'DIAGNOSTIC_HOLD_ENTERED', 'system', now())",
                 (uuid7(), case_id),
             ),
-            (
-                "UPDATE case_record SET diagnostic_hold = true WHERE id = %s",
-                (case_id,),
-            ),
-        ):
-            with operator.transaction():
-                with operator.cursor() as cursor:
-                    cursor.execute("SET TRANSACTION READ ONLY")
-                    with pytest.raises(psycopg.errors.ReadOnlySqlTransaction):
-                        cursor.execute(sql, params)
+            ("UPDATE case_record SET diagnostic_hold = true WHERE id = %s", (case_id,)),
+        )
+        for sql, params in attempts:
+            real_scan = diagnostic_view.scan
+
+            def write_from_inside_the_view(cursor, scoped_case_id=None, _sql=sql, _p=params):
+                cursor.execute(_sql, _p)  # refused by the view's own transaction
+                return real_scan(cursor, scoped_case_id)
+
+            monkeypatch.setattr(diagnostic_view, "scan", write_from_inside_the_view)
+            with pytest.raises(psycopg.errors.ReadOnlySqlTransaction):
+                diagnostic_view.read_case(operator, case_id)
             operator.rollback()
+            monkeypatch.setattr(diagnostic_view, "scan", real_scan)
     finally:
         operator.close()
+
+    observer = psycopg.connect(migrated_database)
+    try:
+        with observer.cursor() as cursor:
+            assert cursor.execute(
+                "SELECT diagnostic_hold FROM case_record WHERE id = %s", (case_id,)
+            ).fetchone() == (False,)
+            assert cursor.execute(
+                "SELECT count(*) FROM event WHERE case_id = %s AND type ="
+                " 'DIAGNOSTIC_HOLD_ENTERED'",
+                (case_id,),
+            ).fetchone() == (0,)
+    finally:
+        observer.close()
+
+
+def test_the_report_is_taken_from_one_snapshot(
+    migrated_database: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`REPEATABLE READ`, not merely `READ ONLY` (review finding 1).
+
+    A commit landing partway through the report must not be half-visible. The
+    concurrent write is committed from inside the view's own run, between the
+    case snapshot and the sections read after it; under `READ COMMITTED` the
+    later sections would show it, and the report would describe a case that
+    never existed in that combination.
+    """
+    setup = psycopg.connect(migrated_database)
+    case_id = seed_case(setup)
+    setup.close()
+
+    writer = psycopg.connect(migrated_database)
+    operator = operator_connection(migrated_database)
+    try:
+        real_scan = diagnostic_view.scan
+        committed: list[UUID] = []
+
+        def commit_concurrently_then_scan(cursor, scoped_case_id=None):
+            if not committed:
+                with writer.cursor() as writer_cursor:
+                    committed.append(
+                        append_event(
+                            writer_cursor,
+                            EventRecord(
+                                type="SYNTHETIC_CONCURRENT",
+                                actor_type="system",
+                                case_id=case_id,
+                            ),
+                        )
+                    )
+                writer.commit()
+            return real_scan(cursor, scoped_case_id)
+
+        monkeypatch.setattr(diagnostic_view, "scan", commit_concurrently_then_scan)
+        report = diagnostic_view.read_case(operator, case_id)
+    finally:
+        operator.close()
+        writer.close()
+
+    assert committed, "the concurrent commit never ran; the test proves nothing"
+    assert committed[0] not in [event_id for event_id, _, _, _ in report.recent_events], (
+        "a commit that landed mid-report is visible in it: the snapshot is not stable"
+    )
+
+
+def test_read_case_refuses_a_connection_with_a_transaction_open(
+    db: psycopg.Connection,
+) -> None:
+    """The isolation level must be set before the first data statement."""
+    case_id = seed_case(db)
+    with db.cursor() as cursor:
+        cursor.execute("SELECT 1")
+    with pytest.raises(diagnostic_view.ViewConnectionMisuse):
+        diagnostic_view.read_case(db, case_id)
+    db.rollback()
+
+
+def test_an_active_hold_without_a_reason_is_shown_as_damage(
+    migrated_database: str,
+) -> None:
+    """Hiding it as "no hold" would conceal exactly what the view exists to surface."""
+    setup = psycopg.connect(migrated_database)
+    case_id = seed_case(setup)
+    with setup.cursor() as cursor:
+        cursor.execute("UPDATE case_record SET diagnostic_hold = true WHERE id = %s", (case_id,))
+    setup.commit()
+    setup.close()
+
+    operator = operator_connection(migrated_database)
+    try:
+        report = diagnostic_view.read_case(operator, case_id)
+        text = render(report)
+    finally:
+        operator.close()
+
+    assert report.hold.active is True
+    assert report.hold.reason_missing is True
+    assert "DIAGNOSTIC HOLD — active, REASON MISSING" in text
 
 
 def test_an_absent_case_is_reported_without_writing(migrated_database: str) -> None:
