@@ -27,7 +27,7 @@ ab485dc31c65edf11539a1089e9ca921c7317bad0138a81a1a589449ada207e5  14-data-model-
 13c31c3ad691a2c891e85dfc28bef2ab8e702daa0695b880d700678b5061a84c  17-state-gate-authority-tech-spec-v0.1.md
 6527859333e950bb862d4701375e611b01c22870d45201847141817ac00f06d3  17-state-gate-authority-tech-spec-v0.2.md
 e23bbc324f9a6adc9c49719895f1317eb36ec72a0d5d65022661670e4b831dbe  17-state-gate-authority-tech-spec-v0.3.md
-20a55eedafb29fc98f1926e99b129d03656297adbd09f82d32ef28be28570487  17-state-gate-authority-tech-spec-v0.4.md
+429466641496025646c7e1019ecb830ad024386eafaa3bca0c37a8528caeadce  17-state-gate-authority-tech-spec-v0.4.md
 89cdc0322665f6b4a7a1bd90d629be60c61a0abaf6d33850b0374879fc86d1e8  18-agent-context-contracts-v0.md
 4fd768d869372abd240338f98fd0ac8d36b37116b1c15690fd5c8b2c57243932  19-integration-api-spec-v0.md
 cba9aa85d5dde29d287e4c053889bb251aadbdc5e9d180165c1f3d82f273ceea  20-security-threat-model-retention-spec-v0.md

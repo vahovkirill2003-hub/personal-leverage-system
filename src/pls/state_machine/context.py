@@ -171,5 +171,8 @@ EXPENSE_INVOLVED = Qualifier("EXPENSE_INVOLVED", "при расходе", lambda
 EXPENSE_NOT_AUTHORIZED = Qualifier(
     "EXPENSE_NOT_AUTHORIZED",
     "`G10_EXPENSE_AUTHORIZED` не выполнен",
-    lambda c: not c.expense_authorized,
+    # An expense has to be named before its authorisation can be denied. Without
+    # one the condition would hold vacuously and `03 v2.2` §10.2 строка 4 would
+    # block an expense that nobody identified.
+    lambda c: c.expense_involved and not c.expense_authorized,
 )
