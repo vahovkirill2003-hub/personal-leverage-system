@@ -657,11 +657,11 @@ def test_the_undecided_overlap_on_relevance_lost_refuses() -> None:
 
 
 def test_neither_undecided_overlap_is_narrowed_by_an_exclusion() -> None:
-    """The refusal must come from the catalogue, not from a test's expectation.
+    """The refusal is a property of the catalogue, asserted on the catalogue.
 
-    An `excluded_states` entry on R39 or R64 would silence both refusals above
-    while leaving every other assertion in this file green, so the absence of
-    that narrowing is asserted directly.
+    The two tests above already fail if either overlap stops being ambiguous.
+    This one names the mechanism that would make it so, so a reader of the
+    catalogue sees why `PAUSED_USER` is left in both source sets.
     """
     assert "PAUSED_USER" not in RULES_BY_ID["R39"].excluded_states
     assert "PAUSED_USER" not in RULES_BY_ID["R64"].excluded_states
