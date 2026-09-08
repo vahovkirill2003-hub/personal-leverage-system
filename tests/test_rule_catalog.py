@@ -25,7 +25,7 @@ from unittest.mock import patch
 import pytest
 
 from pls.state_machine import ACTIVE_STATES, STATES, resolver
-from pls.state_machine.context import USER_ACCEPTANCE_MODES, ResolutionContext
+from pls.state_machine.context import ALWAYS, USER_ACCEPTANCE_MODES, ResolutionContext
 from pls.state_machine.resolver import (
     AmbiguousRule,
     NoRuleApplies,
@@ -114,7 +114,7 @@ def _contexts() -> list[ResolutionContext]:
     contexts, and 2**8 × 3 combinations are cheap enough to check them all.
     """
     out = []
-    for flags in product([False, True], repeat=10):
+    for flags in product([False, True], repeat=11):
         (
             planning,
             accepted,
@@ -126,6 +126,7 @@ def _contexts() -> list[ResolutionContext]:
             counted,
             unrecorded,
             expense,
+            authorized,
         ) = flags
         for return_state in (None, "INTAKE", "EXECUTION"):
             for mode in (None, *sorted(USER_ACCEPTANCE_MODES)):
@@ -141,6 +142,7 @@ def _contexts() -> list[ResolutionContext]:
                         counted=counted,
                         unrecorded_available_data=unrecorded,
                         expense_involved=expense,
+                        expense_authorized=authorized,
                         user_acceptance_mode=mode,
                         return_state=return_state,
                     )
@@ -298,26 +300,63 @@ def test_alternative_bases_are_both_admissible_and_neither_is_a_default() -> Non
     }
 
 
-def test_the_guard_text_of_every_rule_agrees_with_its_executable_guards() -> None:
-    """`guard_text` documents the `03` column; the expression is the semantics.
+#: The three rows where `03` names a guard in order to require its **absence**,
+#: with the context that makes that guard hold. Demanding the guard would invert
+#: the row, so the negation is carried by the rule's qualifier — and a qualifier
+#: only carries it if it actually turns the rule off in that context.
+NEGATED_GUARDS = {
+    "R17": (
+        {"G24_COUNTABLE_EXTERNAL_ACTION"},
+        ResolutionContext(planning_entered=True, countable_external_action=True),
+    ),
+    "R27": ({"G18_COUNTED"}, ResolutionContext(counted=True)),
+    "R74": ({"G10_EXPENSE_AUTHORIZED"}, ResolutionContext(expense_authorized=True)),
+}
 
-    Every `G`-identifier written in the column is either demanded by the
-    expression or is one of the three rows where `03` names a guard in order to
-    require its **absence** — those conditions are carried by the rule's
-    qualifier, and demanding the guard there would invert the row.
-    """
-    negated = {
-        "R17": {"G24_COUNTABLE_EXTERNAL_ACTION"},  # действие ещё не выполнено
-        "R27": {"G18_COUNTED"},  # `G18_COUNTED` не выполнен
-        "R74": {"G10_EXPENSE_AUTHORIZED"},  # guard не выполнен
-    }
+
+def test_the_guard_text_of_every_rule_agrees_with_its_executable_guards() -> None:
+    """`guard_text` documents the `03` column; the expression is the semantics."""
     for rule in RULE_CATALOG:
         mentioned = set(re.findall(r"G\d{2}_[A-Z_]+", rule.guard_text))
-        assert mentioned - rule.guard_ids == negated.get(rule.id, set()), rule.id
+        expected = NEGATED_GUARDS.get(rule.id, (set(), None))[0]
+        assert mentioned - rule.guard_ids == expected, rule.id
         assert rule.guard_ids <= mentioned, rule.id
 
-    assert RULES_BY_ID["R17"].qualifier.name == "BEFORE_FIRST_ACTION"
-    assert RULES_BY_ID["R27"].qualifier.name == "NOT_COUNTED"
+
+def test_every_negated_guard_actually_switches_its_rule_off() -> None:
+    """A name is not a condition: the qualifier is exercised, not just read.
+
+    Each of the three rows applies only while the named guard fails. The test
+    puts the catalogue in the state where that guard **holds** and requires the
+    rule to drop out — which is what distinguishes a real negative condition
+    from a rule that merely carries the word "не выполнен" in its prose.
+    """
+    for rule_id, (guards, holding) in NEGATED_GUARDS.items():
+        rule = RULES_BY_ID[rule_id]
+        assert rule.qualifier is not ALWAYS, rule_id
+        assert rule.qualifier(holding) is False, rule_id
+        assert guards & rule.guard_ids == set(), rule_id
+        for trigger_id in rule.triggers:
+            assert rule.applies(trigger_id, holding) is False, rule_id
+
+
+def test_an_authorised_expense_leaves_the_blocking_rule_without_a_route() -> None:
+    """`03 v2.1` §10.2 строка 4 blocks only what `G10` refused.
+
+    The trigger's name asserts that no authorisation exists; it does not
+    establish it. The verdict is read from the authority records, so a claim of
+    an unapproved expense against an expense that *was* authorised resolves to
+    nothing at all rather than to a block.
+    """
+    unauthorised = ResolutionContext(expense_involved=True, expense_authorized=False)
+    authorised = ResolutionContext(expense_involved=True, expense_authorized=True)
+
+    blocked = resolve("EXECUTION", "UNAPPROVED_EXPENSE_DETECTED", unauthorised)
+    assert blocked.rule.id == "R74"
+    assert blocked.rule.outcome_kind is OutcomeKind.SELF_TRANSITION
+
+    with pytest.raises(NoRuleApplies):
+        resolve("EXECUTION", "UNAPPROVED_EXPENSE_DETECTED", authorised)
 
 
 # --- TriggerRegistry: `17 v0.3` §1.4 ---------------------------------------
@@ -553,14 +592,23 @@ def test_preparation_timers_stop_at_the_first_user_acceptance() -> None:
             resolve("REVALIDATION_REQUIRED", trigger_id, after_acceptance)
 
 
-def test_resolution_is_deterministic_for_every_key() -> None:
+def test_only_the_two_undecided_overlaps_are_ambiguous() -> None:
     """Exhaustive: one rule or a refusal for every (state, trigger, context).
 
     Every combination of the authoritative flags, of the three return states and
     of the four `USER_ACCEPTANCE` mode values is checked against every state and
     every trigger of the registry. Nothing is sampled: determinism is a claim
     about all reachable contexts.
+
+    Two keys are ambiguous on purpose. `03` describes them twice and Кирилл has
+    not decided between the descriptions, so the resolver refuses; resolving them
+    in code would be a decision taken without being made. They are named here so
+    the exception stays finite and visible.
     """
+    undecided = {
+        ("PAUSED_USER", "MATERIAL_CHANGE_DETECTED"),
+        ("PAUSED_USER", "RELEVANCE_LOST"),
+    }
     ambiguous = set()
     for state, trigger_id in _keys():
         base = [
@@ -575,9 +623,50 @@ def test_resolution_is_deterministic_for_every_key() -> None:
         for context in CONTEXTS:
             found = candidates(state, trigger_id, context)
             if len(found) > 1:
-                ambiguous.add((state, trigger_id, tuple(rule.id for rule in found)))
+                ambiguous.add((state, trigger_id))
                 break
-    assert ambiguous == set()
+    assert ambiguous == undecided
+
+
+def test_the_undecided_overlap_on_a_material_change_refuses() -> None:
+    """§8 строка 12 and §9 строка 5 both claim `PAUSED_USER`; neither is chosen."""
+    with pytest.raises(AmbiguousRule) as raised:
+        resolve("PAUSED_USER", "MATERIAL_CHANGE_DETECTED", ResolutionContext())
+    assert {rule.id for rule in raised.value.candidates} == {"R39", "R53"}
+
+
+def test_the_undecided_overlap_on_relevance_lost_refuses() -> None:
+    """The consequential one: choosing R55 would bypass R64's routing.
+
+    R55 goes straight to `EXPERIMENT_CLOSURE`. R64 routes to
+    `EVIDENCE_COLLECTION` when the case holds unrecorded available data
+    (`03 v2.1` §9.1, `PLS-068`). A silent preference for the named row would
+    therefore skip a stage `03` admits, which is why the refusal stands until
+    Кирилл decides.
+    """
+    after_planning = ResolutionContext(planning_entered=True, unrecorded_available_data=True)
+    with pytest.raises(AmbiguousRule) as raised:
+        resolve("PAUSED_USER", "RELEVANCE_LOST", after_planning)
+    assert {rule.id for rule in raised.value.candidates} == {"R55", "R64"}
+    assert RULES_BY_ID["R64"].target_for(after_planning) == "EVIDENCE_COLLECTION"
+    assert RULES_BY_ID["R55"].targets == ("EXPERIMENT_CLOSURE",)
+
+    # The neighbouring pre-Planning row is unaffected: it still resolves alone.
+    before = ResolutionContext(planning_entered=False, return_state="INTAKE")
+    assert resolve("PAUSED_USER", "RELEVANCE_LOST", before).rule.id == "R54"
+
+
+def test_neither_undecided_overlap_is_narrowed_by_an_exclusion() -> None:
+    """The refusal must come from the catalogue, not from a test's expectation.
+
+    An `excluded_states` entry on R39 or R64 would silence both refusals above
+    while leaving every other assertion in this file green, so the absence of
+    that narrowing is asserted directly.
+    """
+    assert "PAUSED_USER" not in RULES_BY_ID["R39"].excluded_states
+    assert "PAUSED_USER" not in RULES_BY_ID["R64"].excluded_states
+    assert "PAUSED_USER" in RULES_BY_ID["R39"].source_states
+    assert "PAUSED_USER" in RULES_BY_ID["R64"].source_states
 
 
 def test_an_ambiguous_input_would_still_fail_closed() -> None:

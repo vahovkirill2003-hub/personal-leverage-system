@@ -41,6 +41,14 @@ class ResolutionContext:
     `expense_involved` describes the action being recorded, read from its own
     record — `03 v2.1` §7 makes `G10_EXPENSE_AUTHORIZED` required "при расходе"
     and not otherwise.
+
+    `expense_authorized` is the verdict of `G10_EXPENSE_AUTHORIZED` on the
+    expense in question, read from the authority records. `03 v2.1` §10.2 строка
+    4 applies **only** when that verdict is negative, so the fact has to be
+    available to the resolver: a trigger named `UNAPPROVED_EXPENSE_DETECTED`
+    asserts the absence of authorisation, it does not establish it. The default
+    is `False` — an expense is unauthorised until an authority record says
+    otherwise, which is also the direction that fails safe.
     """
 
     planning_entered: bool = False
@@ -53,6 +61,7 @@ class ResolutionContext:
     counted: bool = False
     unrecorded_available_data: bool = False
     expense_involved: bool = False
+    expense_authorized: bool = False
     user_acceptance_mode: str | None = None
     return_state: str | None = None
     routed_target: str | None = None
@@ -159,3 +168,8 @@ MODE_REVALIDATED = Qualifier(
     lambda c: c.user_acceptance_mode == "REVALIDATED",
 )
 EXPENSE_INVOLVED = Qualifier("EXPENSE_INVOLVED", "при расходе", lambda c: c.expense_involved)
+EXPENSE_NOT_AUTHORIZED = Qualifier(
+    "EXPENSE_NOT_AUTHORIZED",
+    "`G10_EXPENSE_AUTHORIZED` не выполнен",
+    lambda c: not c.expense_authorized,
+)

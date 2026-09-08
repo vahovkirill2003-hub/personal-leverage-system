@@ -40,14 +40,18 @@ own and recorded on the rule:
   Decided by Кирилл on 7 September 2026.
 * `EVIDENCE_COLLECTION` + `STOP_TRIGGERED` — R23, which carries the same stop
   guard plus `G15_EVIDENCE_READY`. Same decision.
-* `PAUSED_USER` + `MATERIAL_CHANGE_DETECTED` — R53 (§9 строка 5) rather than the
-  general §8 строка 12. Both lead to `REVALIDATION_REQUIRED`, so no guard is
-  lost; the pause row is kept because its required records name the freshness
-  check that found the change. **Open: awaiting Кирилл's confirmation.**
-* `PAUSED_USER` + `RELEVANCE_LOST` after Planning — R55 (§9 строка 7, single
-  target `EXPERIMENT_CLOSURE`) rather than the multi-target §9 строка 16. Here
-  the outcomes do differ, so this one is not settled by symmetry with the case
-  above. **Open: awaiting Кирилл's confirmation.**
+Two overlaps are **not** decided, and the resolver refuses on them rather than
+picking a rule. An undecided overlap resolved in code is a decision made without
+being taken, and the second of these would have been a consequential one:
+
+* `PAUSED_USER` + `MATERIAL_CHANGE_DETECTED` — §8 строка 12 (R39) against §9
+  строка 5 (R53). Both lead to `REVALIDATION_REQUIRED`, but their required
+  records differ.
+* `PAUSED_USER` + `RELEVANCE_LOST` after Planning — §9 строка 7 (R55) against the
+  multi-target §9 строка 16 (R64). The outcomes differ: R55 goes straight to
+  `EXPERIMENT_CLOSURE`, while R64 routes to `EVIDENCE_COLLECTION` when
+  unrecorded available data exists. Silently preferring R55 would bypass that
+  routing.
 
 **Everything not written in `03` stays out of the catalogue.** A rule carries
 the `03` text of its "Обязательные записи" and "Требуется подтверждение
@@ -75,6 +79,7 @@ from pls.state_machine.context import (
     COUNTED,
     DEFERRED_DECISION,
     EXPENSE_INVOLVED,
+    EXPENSE_NOT_AUTHORIZED,
     MODE_REVALIDATED,
     NOT_COUNTED,
     OPERATIONAL_WAIT,
@@ -857,14 +862,17 @@ _SECTION_8: tuple[Rule, ...] = (
         "R39",
         "03 v2.1 §8 строка 12",
         states=NON_TERMINAL_STATES,
-        excluded_states=frozenset({"PAUSED_USER"}),
         triggers=("MATERIAL_CHANGE_DETECTED",),
         guard_text="Изменение входит в раздел 15",
         targets=("REVALIDATION_REQUIRED",),
         records="Изменение, затронутые действия, аннулированные подтверждения",
         confirmation="Нет на остановку; да на новую версию",
         command="DetectMaterialChange",
-        notes="`PAUSED_USER` исключено: его называет поимённо §9 строка 5 (R53)",
+        notes=(
+            "Пересечение с §9 строкой 5 (R53) на `PAUSED_USER` не разведено: решение"
+            " Кирилла не принято, поэтому резолвер отказывает (`AmbiguousRule`), а не"
+            " выбирает одно из двух правил"
+        ),
     ),
     _rule(
         "R40",
@@ -1178,7 +1186,6 @@ _SECTION_9: tuple[Rule, ...] = (
         "R64",
         "03 v2.1 §9 строка 16",
         states=NON_TERMINAL_STATES,
-        excluded_states=frozenset({"PAUSED_USER"}),
         qualifier=AFTER_PLANNING,
         triggers=("RELEVANCE_LOST",),
         guard_text="Потеря подтверждена; целевое состояние вычислено routing policy §9.1",
@@ -1190,7 +1197,13 @@ _SECTION_9: tuple[Rule, ...] = (
         ),
         confirmation="Да, если зависит от решения Кирилла",
         command="RecordRelevanceOutcome",
-        notes="`PAUSED_USER` исключено: его называет поимённо §9 строка 7 (R55)",
+        notes=(
+            "Пересечение с §9 строкой 7 (R55) на `PAUSED_USER` не разведено. Исходы"
+            " различны: R55 ведёт прямо в `EXPERIMENT_CLOSURE`, а настоящее правило при"
+            " наличии незарегистрированных доступных данных маршрутизирует в"
+            " `EVIDENCE_COLLECTION`. Молчаливый выбор R55 обошёл бы эту маршрутизацию,"
+            " поэтому до решения Кирилла резолвер отказывает"
+        ),
     ),
 )
 
@@ -1322,13 +1335,19 @@ _SECTION_10_2: tuple[Rule, ...] = (
         "R74",
         "03 v2.1 §10.2 строка 4",
         states={"EXECUTION"},
+        qualifier=EXPENSE_NOT_AUTHORIZED,
         triggers=("UNAPPROVED_EXPENSE_DETECTED",),
         guard_text="`G10_EXPENSE_AUTHORIZED` не выполнен",
         kind=OutcomeKind.SELF_TRANSITION,
         records="Сумма, назначение, отсутствие подтверждения и отмена",
         confirmation="Нет на блокировку; да до возможного расхода",
         command="BlockUnapprovedExpense",
-        notes="«`EXECUTION`; расход и связанное действие блокированы»",
+        notes=(
+            "«`EXECUTION`; расход и связанное действие блокированы». Отрицательный"
+            " вердикт `G10_EXPENSE_AUTHORIZED` — условие применения правила, а не его"
+            " guard: имя триггера `UNAPPROVED_EXPENSE_DETECTED` отсутствие разрешения"
+            " утверждает, но не доказывает, поэтому оно читается из записей полномочий"
+        ),
     ),
 )
 
