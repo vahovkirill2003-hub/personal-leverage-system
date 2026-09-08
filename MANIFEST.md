@@ -1,6 +1,7 @@
 6f841b1550f112a0a96ce18c061898a557ebffe22b3600ae7aeff4f781eb8597  01-vision-v2.md
 c618056d7712056f3a8315de597318f27df34f2dc92a1578d42f75451fa6e071  02-workflow-spec-v2.md
 41d104b57082d27f06037c7edfadfcc26d6777e2146b6955df59dc017d121c3a  03-state-machine-v2.1.md
+eb3f05f6a629fd41a62bd9b4ee7ed14d20a2b2f6d4caf6cca9ea749cdc4b3207  03-state-machine-v2.2.md
 a06d7febc99c86761cc90d1f8f383cda3fade4b6a789e7a342c1c94254960548  03-state-machine-v2.md
 5b8b2b9bfd08e268418bf4ebe4beb5ded70d7b48751559dd6741bc78b2018d8f  04-dossier-contract-v2.md
 8c72b803a0b4362cccd672a6cbc17a58a6d4ac9282b48c2c3b14dc5215749831  05-gates-v2.md
@@ -8,8 +9,10 @@ a06d7febc99c86761cc90d1f8f383cda3fade4b6a789e7a342c1c94254960548  03-state-machi
 68e9f7e45e43c014a33e3f68f769c68ecc147cc180f52a9101fb197a0afabb97  07-audit-resolution-v0.md
 6e3bd1474d514e951f26dce523079d9e84ffa62b6df30dd2465e43a37d868737  08-audit-closure-verification-v0.md
 df5293c8b2e7be2a7b03d5443aecdadde79ba1894d7689f77b64b268e9762966  09-product-baseline-acceptance-v0.1.md
+953a4cd0a5266d450870ebc7812a04affdd9d07d90feea974ce85cbdff4d207e  09-product-baseline-acceptance-v0.2.md
 05ca7bb44650d5c6eaa72ef0ac5e52036201595ee9085c6bf99dbcd1f6b5db68  09-product-baseline-acceptance-v0.md
 46b4b3f80cc5eeb204027c0d5740fa2cbfabd0ed99bd6a077aba9f30f0bb8cbc  10-decisions-log-v2.1.md
+b28a108491b2ada76dc37a5d7ab7948a2c4ad3a13a2968da3c468617ecbc74bc  10-decisions-log-v2.2.md
 880e4f26edd855cb351b3ab77188728b0fe02c7d4d0922e6226a98da2b09d2e6  10-decisions-log-v2.md
 faf6e52d9562757d64e84861ad4b4a97654dcbf3a281e3421e8709d50a530c22  11-technical-architecture-v1.1.md
 9e648b1db2dfe361e40e34491518675ea775a98a154a6017a1a8cc4ca0b88e0f  12-independent-architecture-audit-v0.md
@@ -24,6 +27,7 @@ ab485dc31c65edf11539a1089e9ca921c7317bad0138a81a1a589449ada207e5  14-data-model-
 13c31c3ad691a2c891e85dfc28bef2ab8e702daa0695b880d700678b5061a84c  17-state-gate-authority-tech-spec-v0.1.md
 6527859333e950bb862d4701375e611b01c22870d45201847141817ac00f06d3  17-state-gate-authority-tech-spec-v0.2.md
 e23bbc324f9a6adc9c49719895f1317eb36ec72a0d5d65022661670e4b831dbe  17-state-gate-authority-tech-spec-v0.3.md
+20a55eedafb29fc98f1926e99b129d03656297adbd09f82d32ef28be28570487  17-state-gate-authority-tech-spec-v0.4.md
 89cdc0322665f6b4a7a1bd90d629be60c61a0abaf6d33850b0374879fc86d1e8  18-agent-context-contracts-v0.md
 4fd768d869372abd240338f98fd0ac8d36b37116b1c15690fd5c8b2c57243932  19-integration-api-spec-v0.md
 cba9aa85d5dde29d287e4c053889bb251aadbdc5e9d180165c1f3d82f273ceea  20-security-threat-model-retention-spec-v0.md
@@ -37,4 +41,5 @@ cba9aa85d5dde29d287e4c053889bb251aadbdc5e9d180165c1f3d82f273ceea  20-security-th
 94087813ef5517a4a3861c5313616a8d29b1df6c81a84b32b964e601d6508bb6  26-implementation-stage-decision-log-v0.2.md
 88454f671b8998aebccc2881cc6023384cf2cb9eb2e37385cb0c5f1f3600b9df  26-implementation-stage-decision-log-v0.3.md
 77c1510591ccd656c8c55c14957ff650a6c00c568f70a530fd4c9c485c317f37  26-implementation-stage-decision-log-v0.4.md
+4db7cedefae636354a091c5b255a1130619b275965dcc9897bcbfb24ca71145b  26-implementation-stage-decision-log-v0.5.md
 2a17cb2d420ffd4c967e325eee76c378dd0b877172e10881184e9783a7aab3de  26-implementation-stage-decision-log-v0.md
