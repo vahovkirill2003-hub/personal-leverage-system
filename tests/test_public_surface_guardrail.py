@@ -99,13 +99,13 @@ def test_the_bundle_applier_is_not_part_of_the_public_surface() -> None:
     from pls.state_machine import executive
 
     assert "execute_trigger" in executive.__all__
-    for private in ("_apply_transition_bundle", "_apply_disposition_bundle", "_create_case"):
+    for private in ("_apply_transition", "_write_dismissal", "_write_creation", "_run"):
         assert private not in executive.__all__
         assert private.startswith("_")
 
 
 def test_no_module_outside_the_state_machine_imports_the_low_level_commit() -> None:
-    """`apply_transition` is not exported beyond the state machine module."""
+    """`_apply_transition` is not exported beyond the state machine module."""
     offenders: list[str] = []
     for path in sorted(SRC.rglob("*.py")):
         relative = _relative(path)
@@ -115,10 +115,10 @@ def test_no_module_outside_the_state_machine_imports_the_low_level_commit() -> N
         for node in ast.walk(tree):
             if isinstance(node, ast.ImportFrom):
                 for alias in node.names:
-                    if alias.name == "apply_transition":
-                        offenders.append(f"{relative} imports apply_transition")
-            if isinstance(node, ast.Attribute) and node.attr == "apply_transition":
-                offenders.append(f"{relative} reaches apply_transition by attribute")
+                    if alias.name == "_apply_transition":
+                        offenders.append(f"{relative} imports _apply_transition")
+            if isinstance(node, ast.Attribute) and node.attr == "_apply_transition":
+                offenders.append(f"{relative} reaches _apply_transition by attribute")
     assert offenders == []
 
 

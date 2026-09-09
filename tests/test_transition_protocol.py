@@ -19,7 +19,7 @@ from alembic.config import Config
 
 from pls.event_ledger import EventRecord, append_event
 from pls.ids import is_uuid7, uuid7
-from pls.state_machine import (
+from pls.state_machine import (  # the private commit is exercised here on purpose
     CaseFacts,
     DiagnosticHoldActive,
     GuardOutcome,
@@ -30,7 +30,7 @@ from pls.state_machine import (
     TransitionRejected,
     UnknownState,
     VersionConflict,
-    apply_transition,
+    _apply_transition,
     load_case_facts,
 )
 
@@ -127,7 +127,7 @@ def test_protocol_commits_event_transition_and_projection_together(
 ) -> None:
     case_id = seed_case(db)
 
-    outcome = apply_transition(db, command_for(case_id, guards=(passing_guard(),)))
+    outcome = _apply_transition(db, command_for(case_id, guards=(passing_guard(),)))
 
     assert outcome.from_state == "EXECUTION"
     assert outcome.to_state == "EVIDENCE_COLLECTION"
@@ -156,7 +156,7 @@ def test_guard_verdicts_are_recorded_with_rule_version_and_fact_references(
 ) -> None:
     case_id = seed_case(db)
 
-    outcome = apply_transition(
+    outcome = _apply_transition(
         db, command_for(case_id, guards=(passing_guard("G20_WITHIN_TIMEBOX"),))
     )
 
@@ -174,10 +174,10 @@ def test_guard_verdicts_are_recorded_with_rule_version_and_fact_references(
 
 def test_version_mismatch_is_a_conflict_and_leaves_no_effect(db: psycopg.Connection) -> None:
     case_id = seed_case(db)
-    apply_transition(db, command_for(case_id))
+    _apply_transition(db, command_for(case_id))
 
     with pytest.raises(VersionConflict) as conflict:
-        apply_transition(db, command_for(case_id, version=1))
+        _apply_transition(db, command_for(case_id, version=1))
 
     assert conflict.value.expected == 1
     assert conflict.value.facts.case_version == 2
@@ -189,7 +189,7 @@ def test_guard_rejection_aborts_the_whole_transaction(db: psycopg.Connection) ->
     case_id = seed_case(db)
 
     with pytest.raises(GuardRejected) as rejection:
-        apply_transition(
+        _apply_transition(
             db,
             command_for(
                 case_id,
@@ -225,7 +225,7 @@ def test_terminal_transition_sets_status_locks_case_and_releases_slot(
         )
     db.commit()
 
-    apply_transition(db, command_for(case_id, to_state="CLOSED_COUNTED"))
+    _apply_transition(db, command_for(case_id, to_state="CLOSED_COUNTED"))
 
     with db.cursor() as cursor:
         facts = load_case_facts(cursor, case_id, lock=False)
@@ -236,13 +236,13 @@ def test_terminal_transition_sets_status_locks_case_and_releases_slot(
     )
 
     with pytest.raises(TerminalLocked):
-        apply_transition(db, command_for(case_id, version=2, to_state="EXECUTION"))
+        _apply_transition(db, command_for(case_id, version=2, to_state="EXECUTION"))
 
 
 def test_paused_state_sets_status_without_terminal_lock(db: psycopg.Connection) -> None:
     case_id = seed_case(db)
 
-    apply_transition(db, command_for(case_id, to_state="PAUSED_USER"))
+    _apply_transition(db, command_for(case_id, to_state="PAUSED_USER"))
 
     with db.cursor() as cursor:
         facts = load_case_facts(cursor, case_id, lock=False)
@@ -279,7 +279,7 @@ def test_diagnostic_hold_blocks_every_transition_without_exemption(
     # along so the outbox is checked for a partial effect too (`17` §3.5).
     for target in ("EVIDENCE_COLLECTION", "PAUSED_USER", "CLOSED_COUNTED"):
         with pytest.raises(DiagnosticHoldActive):
-            apply_transition(
+            _apply_transition(
                 db,
                 command_for(
                     case_id,
@@ -311,14 +311,14 @@ def test_unknown_target_state_is_refused_before_any_write(db: psycopg.Connection
     case_id = seed_case(db)
 
     with pytest.raises(UnknownState):
-        apply_transition(db, command_for(case_id, to_state="NOT_IN_03"))
+        _apply_transition(db, command_for(case_id, to_state="NOT_IN_03"))
 
     assert count(db, "SELECT count(*) FROM event WHERE case_id = %s", (case_id,)) == 0
 
 
 def test_missing_case_is_refused(db: psycopg.Connection) -> None:
     with pytest.raises(TransitionRejected):
-        apply_transition(db, command_for(uuid7()))
+        _apply_transition(db, command_for(uuid7()))
 
 
 def test_outbox_intent_commits_with_the_event(db: psycopg.Connection) -> None:
@@ -329,7 +329,7 @@ def test_outbox_intent_commits_with_the_event(db: psycopg.Connection) -> None:
         payload_ref="synthetic-ref",
     )
 
-    outcome = apply_transition(db, command_for(case_id, notifications=(intent,)))
+    outcome = _apply_transition(db, command_for(case_id, notifications=(intent,)))
 
     with db.cursor() as cursor:
         stored = cursor.execute(
@@ -340,7 +340,7 @@ def test_outbox_intent_commits_with_the_event(db: psycopg.Connection) -> None:
 
 def test_history_is_append_only_for_the_runtime_role(db: psycopg.Connection) -> None:
     case_id = seed_case(db)
-    outcome = apply_transition(db, command_for(case_id))
+    outcome = _apply_transition(db, command_for(case_id))
 
     with db.cursor() as cursor, pytest.raises(psycopg.Error):
         cursor.execute(
@@ -359,7 +359,7 @@ def test_duplicate_version_for_a_case_is_rejected_by_the_database(
 ) -> None:
     """(case_id, case_version_after) is UNIQUE, so no two transitions share a version."""
     case_id = seed_case(db)
-    outcome = apply_transition(db, command_for(case_id))
+    outcome = _apply_transition(db, command_for(case_id))
 
     with db.cursor() as cursor:
         event_id = append_event(
@@ -391,7 +391,7 @@ def test_concurrent_commands_produce_exactly_one_effect(migrated_database: str) 
         connection = psycopg.connect(migrated_database)
         try:
             barrier.wait(timeout=10)
-            apply_transition(connection, command_for(case_id, to_state=target_state))
+            _apply_transition(connection, command_for(case_id, to_state=target_state))
             return "committed"
         except VersionConflict:
             return "conflict"

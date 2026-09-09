@@ -10,7 +10,7 @@ The commands here are the only writes admitted while a hold is active, besides
 the four exceptions `17 v0.3` §5 names (`ExitDiagnosticHold`, read-only
 diagnostics, `RegisterLateEvidence` on terminal cases, and `FireTimer` in its
 materialize-without-transition mode). Everything else is refused by
-`apply_transition`, which has no exemption flag to pass.
+`_apply_transition`, which has no exemption flag to pass.
 """
 
 from __future__ import annotations

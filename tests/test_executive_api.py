@@ -22,18 +22,23 @@ from alembic import command as alembic_command
 from alembic.config import Config
 
 from pls.ids import uuid7
-from pls.state_machine import TerminalLocked, VersionConflict, load_case_facts
+from pls.state_machine import (
+    DiagnosticHoldActive,
+    TerminalLocked,
+    VersionConflict,
+    load_case_facts,
+)
 from pls.state_machine.executive import (
     CaseDismissed,
     CommandRejected,
-    GuardUnavailable,
-    LoaderIncomplete,
+    PreconditionFailed,
+    RuleNotExecutable,
     TriggerCommand,
     execute_trigger,
-    expense_is_authorized,
+    expense_authority,
     load_authoritative_context,
 )
-from pls.state_machine.resolver import AmbiguousRule, NoRuleApplies
+from pls.state_machine.resolver import AmbiguousRule
 from pls.state_machine.rules import OutcomeKind
 from pls.state_machine.triggers import UnknownTrigger
 
@@ -104,12 +109,25 @@ def _seed_event(cursor: psycopg.Cursor, case_id: UUID) -> UUID:
     return event_id
 
 
-def dismissal_payload() -> dict[str, object]:
-    return {
+def dismissal_payload(**overrides: object) -> dict[str, object]:
+    payload: dict[str, object] = {
+        "ground": "OUT_OF_DOMAIN",
         "original_request_ref": "synthetic://request/1",
         "reason": "синтетическая причина прекращения",
-        "applied_rule": "G27",
         "actual_system_time_sec": 42,
+    }
+    payload.update(overrides)
+    return payload
+
+
+def late_evidence_payload() -> dict[str, object]:
+    return {
+        "provenance": "внешний ответ",
+        "source": "synthetic://source/1",
+        "captured_at": "2026-09-09T00:00:00+00:00",
+        "content_hash": "a" * 64,
+        "strength": "умеренное",
+        "rationale": "синтетическое обоснование",
     }
 
 
@@ -389,7 +407,7 @@ def test_a_second_case_cannot_take_the_occupied_slot(db: psycopg.Connection) -> 
     )
     before = count(db, "SELECT count(*) FROM case_record", ())
 
-    with pytest.raises(CommandRejected) as raised:
+    with pytest.raises(PreconditionFailed) as raised:
         execute_trigger(
             db,
             TriggerCommand(
@@ -399,7 +417,7 @@ def test_a_second_case_cannot_take_the_occupied_slot(db: psycopg.Connection) -> 
                 payload=payload,
             ),
         )
-    assert "G01_SCOPE" in str(raised.value)
+    assert "slot" in str(raised.value)
     assert count(db, "SELECT count(*) FROM case_record", ()) == before
 
 
@@ -466,22 +484,59 @@ def _revoking_consent(
     return consent_id
 
 
+def _consent_and_grant_without_expense(connection: psycopg.Connection, case_id: UUID) -> None:
+    """An authority that stands on its own, with nothing spent under it yet."""
+    _authorised_expense(connection, case_id, with_expense=False)
+
+
+def _unauthorised_expense(connection: psycopg.Connection, case_id: UUID) -> UUID:
+    """A real, structurally complete expense whose grant does not authorise it.
+
+    A "bare" expense cannot exist: `fk_expense_grant_consent` requires a real
+    consent and a real grant, so the difference between the two expenses of a
+    case is never the presence of the rows — it is whether the grant is active
+    and covers the terms. That is precisely what a case-level check misses.
+    """
+    return _authorised_expense(connection, case_id, grant_status="revoked")
+
+
 def _authorised_expense(
-    connection: psycopg.Connection, case_id: UUID, *, revoked: bool = False
+    connection: psycopg.Connection,
+    case_id: UUID,
+    *,
+    revoked: bool = False,
+    grant_status: str = "active",
+    with_expense: bool = True,
+    requested_amount: int = 100,
+    requested_purpose: str = "синтетическая цель",
 ) -> UUID:
     """Insert one synthetic expense with its own consent and grant, and return its id."""
     intent_id, consent_id, grant_id, expense_id = uuid7(), uuid7(), uuid7(), uuid7()
     dossier_id, revision_id = uuid7(), uuid7()
     content_hash = f"{uuid7().hex}{uuid7().hex}"
     with connection.cursor() as cursor:
-        cursor.execute("INSERT INTO dossier (id, case_id) VALUES (%s, %s)", (dossier_id, case_id))
+        # One dossier per case: a second expense of the same case reuses it.
+        cursor.execute(
+            """
+            INSERT INTO dossier (id, case_id) VALUES (%s, %s)
+            ON CONFLICT (case_id) DO NOTHING
+            """,
+            (dossier_id, case_id),
+        )
+        cursor.execute("SELECT id FROM dossier WHERE case_id = %s", (case_id,))
+        dossier_id = cursor.fetchone()[0]
         cursor.execute(
             """
             INSERT INTO dossier_revision
               (id, dossier_id, revision_number, content_hash, materiality, published_at)
-            VALUES (%s, %s, 1, %s, 'material', now())
+            VALUES (
+                %s, %s,
+                (SELECT coalesce(max(revision_number), 0) + 1
+                 FROM dossier_revision WHERE dossier_id = %s),
+                %s, 'material', now()
+            )
             """,
-            (revision_id, dossier_id, content_hash),
+            (revision_id, dossier_id, dossier_id, content_hash),
         )
         cursor.execute(
             """
@@ -521,20 +576,31 @@ def _authorised_expense(
         cursor.execute(
             """
             INSERT INTO authority_grant
-              (id, case_id, consent_id, scope_data, scope_amount, scope_currency, status)
-            VALUES (%s, %s, %s, '{}', 100, 'RUB', 'active')
+              (id, case_id, consent_id, scope_data, scope_amount, scope_currency,
+               scope_purpose, status)
+            VALUES (%s, %s, %s, '{}', 100, 'RUB', 'синтетическая цель', %s)
             """,
-            (grant_id, case_id, consent_id),
+            (grant_id, case_id, consent_id, grant_status),
         )
+        if not with_expense:
+            connection.commit()
+            return expense_id
         cursor.execute(
             """
             INSERT INTO expense
               (id, case_id, request_amount, request_currency, request_purpose, request_action_ref,
                request_risk, request_term, authorization_grant_id, consent_id)
-            VALUES (%s, %s, 100, 'RUB', 'синтетическая цель', 'synthetic://action/1',
+            VALUES (%s, %s, %s, 'RUB', %s, 'synthetic://action/1',
                     'низкий', 'разовый', %s, %s)
             """,
-            (expense_id, case_id, grant_id, consent_id),
+            (
+                expense_id,
+                case_id,
+                requested_amount,
+                requested_purpose,
+                grant_id,
+                consent_id,
+            ),
         )
     connection.commit()
     return expense_id
@@ -545,49 +611,87 @@ def test_authorisation_is_a_property_of_the_expense_not_of_the_case(
 ) -> None:
     """`PLS-009`: every expense is confirmed separately.
 
-    An authorised expense on the case does not authorise a second one. The test
-    would pass against a loader answering "does this case hold any authority",
-    so it asks about a *different* expense of the same case and requires a
-    negative answer.
+    Both expenses are real rows of the same case, and only one of them carries a
+    consent and a grant of its own. A loader answering "does this case hold any
+    authority" would call both authorised, which is the mistake this test exists
+    to catch — an id that points at nothing would not catch it.
     """
     case_id = seed_case(db, state="EXECUTION")
     authorised = _authorised_expense(db, case_id)
+    unauthorised = _unauthorised_expense(db, case_id)
 
     with db.cursor() as cursor:
-        assert expense_is_authorized(cursor, case_id, authorised) is True
-        assert expense_is_authorized(cursor, case_id, uuid7()) is False
+        assert expense_authority(cursor, case_id, authorised).authorised_on_modelled_terms is True
+        second = expense_authority(cursor, case_id, unauthorised)
+    assert second.expense_exists is True
+    assert second.authorised_on_modelled_terms is False
 
     other_case = seed_case(db, state="EXECUTION")
     with db.cursor() as cursor:
         # The same expense read against another case is not authorised for it.
-        assert expense_is_authorized(cursor, other_case, authorised) is False
+        assert expense_authority(cursor, other_case, authorised).expense_exists is False
 
 
 def test_a_revoked_consent_withdraws_the_authorisation(db: psycopg.Connection) -> None:
-    """A revoked consent is not a basis, and the loader reads the revocation.
+    """A revoked consent is no basis, and the loader reads the revocation.
 
     `consent` is append-only, so the revocation cannot be applied by UPDATE: the
-    row carries `revoked_by_consent_id` from the start. The fixture therefore
-    creates the consent already revoked, which is the only shape the schema
-    admits — and the point under test is the loader's reading of that column,
-    not the mechanism by which it came to hold a value.
+    row carries `revoked_by_consent_id` from the start and it points at a consent
+    that really exists. What is under test is the loader's reading of it.
     """
     case_id = seed_case(db, state="EXECUTION")
     expense_id = _authorised_expense(db, case_id, revoked=True)
 
     with db.cursor() as cursor:
-        assert expense_is_authorized(cursor, case_id, expense_id) is False
+        verdict = expense_authority(cursor, case_id, expense_id)
+    assert verdict.authorised_on_modelled_terms is False
+    assert "revoked" in verdict.reason
 
 
-def test_blocking_an_unapproved_expense_needs_the_expense_named(db: psycopg.Connection) -> None:
-    """R74 is about one expense; unnamed, it blocks nothing identifiable.
+def test_an_inactive_grant_is_not_an_authorisation(db: psycopg.Connection) -> None:
+    case_id = seed_case(db, state="EXECUTION")
+    expense_id = _authorised_expense(db, case_id, grant_status="revoked")
 
-    The negative condition of `03 v2.2` §10.2 строка 4 would otherwise hold
-    vacuously — "no authorisation was found" is trivially true when no expense
-    was named — and the rule would fire against nothing.
+    with db.cursor() as cursor:
+        verdict = expense_authority(cursor, case_id, expense_id)
+    assert verdict.authorised_on_modelled_terms is False
+    assert "not active" in verdict.reason
+
+
+def test_an_amount_above_the_granted_scope_is_not_authorised(db: psycopg.Connection) -> None:
+    """The grant authorises terms, not an expense in the abstract."""
+    case_id = seed_case(db, state="EXECUTION")
+    expense_id = _authorised_expense(db, case_id, requested_amount=1000)
+
+    with db.cursor() as cursor:
+        verdict = expense_authority(cursor, case_id, expense_id)
+    assert verdict.authorised_on_modelled_terms is False
+    assert "amount" in verdict.reason
+
+
+def test_a_purpose_outside_the_granted_scope_is_not_authorised(db: psycopg.Connection) -> None:
+    case_id = seed_case(db, state="EXECUTION")
+    expense_id = _authorised_expense(db, case_id, requested_purpose="другая цель")
+
+    with db.cursor() as cursor:
+        verdict = expense_authority(cursor, case_id, expense_id)
+    assert verdict.authorised_on_modelled_terms is False
+    assert "purpose" in verdict.reason
+
+
+def test_blocking_an_unapproved_expense_is_a_closed_route(db: psycopg.Connection) -> None:
+    """R74 is closed: its fourth mandatory record has no representation.
+
+    `03 v2.2` §10.2 строка 4 requires the expense and the linked action to be
+    blocked and cancelled. `expense` and `external_action` are append-only with
+    no status column, so three of the four mandatory records could be written and
+    the fourth could not — which would be a partial execution reported as a
+    success. The route refuses until the schema question is decided.
     """
     case_id = seed_case(db, state="EXECUTION")
-    with pytest.raises(NoRuleApplies):
+    expense_id = _unauthorised_expense(db, case_id)
+
+    with pytest.raises(RuleNotExecutable) as raised:
         execute_trigger(
             db,
             TriggerCommand(
@@ -597,36 +701,19 @@ def test_blocking_an_unapproved_expense_needs_the_expense_named(db: psycopg.Conn
                 case_id=case_id,
                 expected_case_version=1,
             ),
+            expense_id=expense_id,
         )
-
-    # Named and unauthorised, the same command blocks the expense.
-    expense_id = uuid7()
-    result = execute_trigger(
-        db,
-        TriggerCommand(
-            trigger_id="UNAPPROVED_EXPENSE_DETECTED",
-            actor_type="system",
-            idempotency_key="k11b",
-            case_id=case_id,
-            expected_case_version=1,
-        ),
-        expense_id=expense_id,
-    )
-    assert result.rule_id == "R74"
-    assert result.outcome_kind is OutcomeKind.SELF_TRANSITION
-    assert result.to_state == "EXECUTION"
-    assert result.case_version_after == 2
+    assert "append-only" in str(raised.value)
+    assert count(db, "SELECT count(*) FROM event WHERE case_id = %s", (case_id,)) == 1
 
 
 # --- refusals rather than invented facts -----------------------------------
 
 
-def test_a_rule_needing_an_unavailable_fact_is_refused_not_guessed(
-    db: psycopg.Connection,
-) -> None:
+def test_a_rule_needing_an_unavailable_fact_is_a_closed_route(db: psycopg.Connection) -> None:
     """`G18_COUNTED` belongs to TB-08; a default here would decide the outcome."""
     case_id = seed_case(db, state="DECISION_UPDATE")
-    with pytest.raises(LoaderIncomplete) as raised:
+    with pytest.raises(RuleNotExecutable) as raised:
         execute_trigger(
             db,
             TriggerCommand(
@@ -640,10 +727,12 @@ def test_a_rule_needing_an_unavailable_fact_is_refused_not_guessed(
     assert "TB-08" in str(raised.value)
 
 
-def test_a_rule_whose_guard_has_no_implementation_is_refused(db: psycopg.Connection) -> None:
+def test_a_rule_whose_guard_has_no_implementation_is_a_closed_route(
+    db: psycopg.Connection,
+) -> None:
     """An unevaluated guard is never treated as passed."""
     case_id = seed_case(db, state="INTAKE")
-    with pytest.raises(GuardUnavailable) as raised:
+    with pytest.raises(RuleNotExecutable) as raised:
         execute_trigger(
             db,
             TriggerCommand(
@@ -655,3 +744,471 @@ def test_a_rule_whose_guard_has_no_implementation_is_refused(db: psycopg.Connect
             ),
         )
     assert "G01_SCOPE" in str(raised.value)
+
+
+def test_every_rule_is_either_contracted_or_closed_with_a_reason() -> None:
+    """No rule falls through: the dispatch has no default branch.
+
+    A rule that is neither contracted nor closed would be executed by whatever
+    protocol happened to match its kind, with none of its own conditions checked.
+    """
+    from pls.state_machine.executive import CLOSED_RULES, RULE_CONTRACTS
+    from pls.state_machine.rules import RULE_CATALOG
+
+    for rule in RULE_CATALOG:
+        contracted = rule.id in RULE_CONTRACTS
+        closed = rule.id in CLOSED_RULES
+        assert contracted != closed, rule.id
+        if closed:
+            assert len(CLOSED_RULES[rule.id]) > 20, rule.id
+
+
+def test_a_multi_target_rule_is_closed_rather_than_steered_from_outside() -> None:
+    """The route is computed from records or the rule does not run at all."""
+    import inspect
+
+    from pls.state_machine.executive import CLOSED_RULES
+    from pls.state_machine.executive import execute_trigger as entry
+    from pls.state_machine.rules import RULE_CATALOG
+
+    assert "routed_target" not in inspect.signature(entry).parameters
+    for rule in RULE_CATALOG:
+        if rule.multi_target:
+            assert rule.id in CLOSED_RULES, rule.id
+
+
+# --- the conditions `03` states in prose are checked -----------------------
+
+
+def test_a_dismissal_without_an_admissible_ground_is_refused(db: psycopg.Connection) -> None:
+    """`G27` has two halves and the second one is the ground (`03 v2.2` §5).
+
+    A case that has done nothing at all still cannot be dismissed for no stated
+    reason: the guard lists five admissible grounds and nothing else counts.
+    """
+    case_id = seed_case(db)
+    from pls.state_machine import GuardRejected
+
+    with pytest.raises(GuardRejected) as raised:
+        execute_trigger(
+            db,
+            TriggerCommand(
+                trigger_id="PRE_EXPERIMENT_DISMISSED",
+                actor_type="user",
+                idempotency_key="g1",
+                case_id=case_id,
+                expected_case_version=1,
+                payload=dismissal_payload(ground="ПОТОМУ_ЧТО"),
+            ),
+        )
+    assert "G27_PRE_EXPERIMENT_DISMISSIBLE" in str(raised.value)
+    assert (
+        count(db, "SELECT count(*) FROM pre_experiment_dismissal WHERE case_id = %s", (case_id,))
+        == 0
+    )
+
+
+def test_a_dismissal_on_kirills_decision_needs_his_confirmation(db: psycopg.Connection) -> None:
+    """`03 v2.2` §7 and §10.1: when the outcome is his choice, it must be his."""
+    case_id = seed_case(db)
+
+    with pytest.raises(PreconditionFailed) as raised:
+        execute_trigger(
+            db,
+            TriggerCommand(
+                trigger_id="PRE_EXPERIMENT_DISMISSED",
+                actor_type="user",
+                idempotency_key="g2",
+                case_id=case_id,
+                expected_case_version=1,
+                payload=dismissal_payload(ground="USER_STOPPED_PREPARATION"),
+            ),
+        )
+    assert "confirmation" in str(raised.value)
+
+
+def test_a_confirmation_from_another_case_is_not_a_confirmation(db: psycopg.Connection) -> None:
+    """An id that points somewhere is not the same as a confirmation of this."""
+    case_id = seed_case(db)
+    other_case = seed_case(db)
+    with db.cursor() as cursor:
+        cursor.execute("SELECT id FROM event WHERE case_id = %s LIMIT 1", (other_case,))
+        foreign_event = cursor.fetchone()[0]
+
+    with pytest.raises(PreconditionFailed) as raised:
+        execute_trigger(
+            db,
+            TriggerCommand(
+                trigger_id="PRE_EXPERIMENT_DISMISSED",
+                actor_type="user",
+                idempotency_key="g3",
+                case_id=case_id,
+                expected_case_version=1,
+                payload=dismissal_payload(
+                    ground="USER_STOPPED_PREPARATION", user_confirmation_event_id=foreign_event
+                ),
+            ),
+        )
+    assert "another case" in str(raised.value)
+
+
+def test_a_suspended_preparation_is_dismissed_only_with_a_real_confirmation(
+    db: psycopg.Connection,
+) -> None:
+    """R69 (`03 v2.2` §10.1) requires the confirmation outright, and it is checked."""
+    case_id = seed_case(db)
+    with db.cursor() as cursor:
+        cursor.execute(
+            """
+            INSERT INTO event (id, case_id, type, actor_type, occurred_at)
+            VALUES (%s, %s, 'PREPARATION_LIMIT_REACHED', 'system', now())
+            """,
+            (uuid7(), case_id),
+        )
+        confirmation = uuid7()
+        cursor.execute(
+            """
+            INSERT INTO event (id, case_id, type, actor_type, occurred_at)
+            VALUES (%s, %s, 'PRE_EXPERIMENT_DISMISSED', 'user', now())
+            """,
+            (confirmation, case_id),
+        )
+    db.commit()
+
+    with pytest.raises(PreconditionFailed):
+        execute_trigger(
+            db,
+            TriggerCommand(
+                trigger_id="PRE_EXPERIMENT_DISMISSED",
+                actor_type="user",
+                idempotency_key="g4",
+                case_id=case_id,
+                expected_case_version=1,
+                payload=dismissal_payload(ground="OUT_OF_DOMAIN"),
+            ),
+        )
+
+    result = execute_trigger(
+        db,
+        TriggerCommand(
+            trigger_id="PRE_EXPERIMENT_DISMISSED",
+            actor_type="user",
+            idempotency_key="g5",
+            case_id=case_id,
+            expected_case_version=1,
+            payload=dismissal_payload(
+                ground="USER_STOPPED_PREPARATION", user_confirmation_event_id=confirmation
+            ),
+        ),
+    )
+    assert result.rule_id == "R69"
+
+
+def test_an_expense_blocks_the_dismissal(db: psycopg.Connection) -> None:
+    """`03 v2.2` §7: the record asserts there was no expense, so that is checked."""
+    case_id = seed_case(db)
+    _authorised_expense(db, case_id)
+
+    with pytest.raises(PreconditionFailed) as raised:
+        execute_trigger(
+            db,
+            TriggerCommand(
+                trigger_id="PRE_EXPERIMENT_DISMISSED",
+                actor_type="user",
+                idempotency_key="g6",
+                case_id=case_id,
+                expected_case_version=1,
+                payload=dismissal_payload(),
+            ),
+        )
+    assert "expense" in str(raised.value)
+
+
+def test_a_standing_consent_alone_blocks_the_dismissal(db: psycopg.Connection) -> None:
+    """ "Отсутствие обязательства" is verified, and not through the expense.
+
+    This case has a consent and an authority grant and **no expense and no
+    action**, so a check that looked only at actions and expenses would let the
+    dismissal through while an obligation stands. Before Experiment Planning an
+    obligation can only have arisen through one of these four modelled paths,
+    which is what makes their absence an establishment rather than an assumption.
+    """
+    case_id = seed_case(db)
+    _consent_and_grant_without_expense(db, case_id)
+
+    assert count(db, "SELECT count(*) FROM expense WHERE case_id = %s", (case_id,)) == 0
+    assert count(db, "SELECT count(*) FROM external_action WHERE case_id = %s", (case_id,)) == 0
+
+    with pytest.raises(PreconditionFailed) as raised:
+        execute_trigger(
+            db,
+            TriggerCommand(
+                trigger_id="PRE_EXPERIMENT_DISMISSED",
+                actor_type="user",
+                idempotency_key="g6b",
+                case_id=case_id,
+                expected_case_version=1,
+                payload=dismissal_payload(),
+            ),
+        )
+    assert "obligation" in str(raised.value)
+    assert (
+        count(db, "SELECT count(*) FROM pre_experiment_dismissal WHERE case_id = %s", (case_id,))
+        == 0
+    )
+
+
+def test_the_applied_rule_is_written_from_the_resolution(db: psycopg.Connection) -> None:
+    """The caller does not get to say which rule was applied to its command."""
+    case_id = seed_case(db, state="CLARIFICATION")
+    execute_trigger(
+        db,
+        TriggerCommand(
+            trigger_id="PRE_EXPERIMENT_DISMISSED",
+            actor_type="user",
+            idempotency_key="g7",
+            case_id=case_id,
+            expected_case_version=1,
+            payload=dismissal_payload(),
+        ),
+    )
+    with db.cursor() as cursor:
+        cursor.execute(
+            "SELECT applied_rule, stage FROM pre_experiment_dismissal WHERE case_id = %s",
+            (case_id,),
+        )
+        applied_rule, stage = cursor.fetchone()
+    assert applied_rule == "R05"  # `03 v2.2` §7 строка 5, the CLARIFICATION row
+    assert stage == "CLARIFICATION"
+
+
+def test_an_undeclared_payload_field_rejects_the_whole_input(db: psycopg.Connection) -> None:
+    """`17 v0.4` §3.1 п. 4: no partial reading, no soft ignoring."""
+    case_id = seed_case(db)
+    with pytest.raises(CommandRejected) as raised:
+        execute_trigger(
+            db,
+            TriggerCommand(
+                trigger_id="PRE_EXPERIMENT_DISMISSED",
+                actor_type="user",
+                idempotency_key="g8",
+                case_id=case_id,
+                expected_case_version=1,
+                payload=dismissal_payload(shortcut="yes"),
+            ),
+        )
+    assert "shortcut" in str(raised.value)
+    assert (
+        count(db, "SELECT count(*) FROM pre_experiment_dismissal WHERE case_id = %s", (case_id,))
+        == 0
+    )
+
+
+def test_a_field_of_the_wrong_type_is_refused(db: psycopg.Connection) -> None:
+    case_id = seed_case(db)
+    with pytest.raises(CommandRejected):
+        execute_trigger(
+            db,
+            TriggerCommand(
+                trigger_id="PRE_EXPERIMENT_DISMISSED",
+                actor_type="user",
+                idempotency_key="g9",
+                case_id=case_id,
+                expected_case_version=1,
+                payload=dismissal_payload(actual_system_time_sec="сорок две секунды"),
+            ),
+        )
+
+
+# --- diagnostic hold: the exceptions of `17 v0.4` §5 -----------------------
+
+
+def test_a_hold_admits_late_evidence_and_refuses_the_rest(db: psycopg.Connection) -> None:
+    """§5 lists the exceptions and closes the list; late evidence is on it."""
+    case_id = seed_case(db, state="CLOSED_NOT_COUNTED", terminal=True)
+    with db.cursor() as cursor:
+        cursor.execute("UPDATE case_record SET diagnostic_hold = true WHERE id = %s", (case_id,))
+    db.commit()
+
+    result = execute_trigger(
+        db,
+        TriggerCommand(
+            trigger_id="LATE_EXTERNAL_RESPONSE_RECEIVED",
+            actor_type="system",
+            idempotency_key="h1",
+            case_id=case_id,
+            expected_case_version=1,
+            payload=late_evidence_payload(),
+        ),
+    )
+    assert result.rule_id == "R77"
+
+    held = seed_case(db, state="INTAKE")
+    with db.cursor() as cursor:
+        cursor.execute("UPDATE case_record SET diagnostic_hold = true WHERE id = %s", (held,))
+    db.commit()
+    with pytest.raises(DiagnosticHoldActive):
+        execute_trigger(
+            db,
+            TriggerCommand(
+                trigger_id="PRE_EXPERIMENT_DISMISSED",
+                actor_type="user",
+                idempotency_key="h2",
+                case_id=held,
+                expected_case_version=1,
+                payload=dismissal_payload(),
+            ),
+        )
+
+
+# --- idempotency returns what happened, and survives a concurrent repeat ----
+
+
+def test_a_replay_returns_the_stored_outcome_verbatim(db: psycopg.Connection) -> None:
+    case_id = seed_case(db)
+    first = execute_trigger(
+        db,
+        TriggerCommand(
+            trigger_id="PRE_EXPERIMENT_DISMISSED",
+            actor_type="user",
+            idempotency_key="i1",
+            case_id=case_id,
+            expected_case_version=1,
+            payload=dismissal_payload(),
+        ),
+    )
+    again = execute_trigger(
+        db,
+        TriggerCommand(
+            trigger_id="PRE_EXPERIMENT_DISMISSED",
+            actor_type="user",
+            idempotency_key="i1",
+            case_id=case_id,
+            expected_case_version=1,
+            payload=dismissal_payload(),
+        ),
+    )
+    assert again.replayed is True
+    assert (again.rule_id, again.case_id, again.event_id) == (
+        first.rule_id,
+        first.case_id,
+        first.event_id,
+    )
+    assert again.outcome_kind is first.outcome_kind
+    assert (again.case_version_before, again.case_version_after) == (
+        first.case_version_before,
+        first.case_version_after,
+    )
+
+
+def test_a_concurrent_repeat_gets_the_first_result_not_a_conflict(
+    migrated_database: str, db: psycopg.Connection
+) -> None:
+    """Two connections, one command.
+
+    The second must not be told the version moved under it, and must not be told
+    the slot is taken: it sent the same command, so it gets the same answer.
+    """
+    case_id = seed_case(db)
+    command = TriggerCommand(
+        trigger_id="PRE_EXPERIMENT_DISMISSED",
+        actor_type="user",
+        idempotency_key="i2",
+        case_id=case_id,
+        expected_case_version=1,
+        payload=dismissal_payload(),
+    )
+
+    other = psycopg.connect(migrated_database)
+    try:
+        first = execute_trigger(db, command)
+        second = execute_trigger(other, command)
+    finally:
+        other.close()
+
+    assert second.replayed is True
+    assert second.event_id == first.event_id
+    assert (
+        count(db, "SELECT count(*) FROM pre_experiment_dismissal WHERE case_id = %s", (case_id,))
+        == 1
+    )
+
+
+def test_a_concurrent_repeat_of_a_creation_makes_one_case(migrated_database: str) -> None:
+    release_slot(psycopg.connect(migrated_database))
+    command = TriggerCommand(
+        trigger_id="CASE_SUBMITTED",
+        actor_type="user",
+        idempotency_key="i3",
+        payload={
+            "message_ref": "synthetic://message/9",
+            "materials_ref": "synthetic://materials/9",
+            "baseline_ref": "synthetic://baseline/9",
+            "timezone": "UTC",
+        },
+    )
+    one = psycopg.connect(migrated_database)
+    two = psycopg.connect(migrated_database)
+    try:
+        first = execute_trigger(one, command)
+        second = execute_trigger(two, command)
+        with one.cursor() as cursor:
+            cursor.execute("SELECT count(*) FROM case_record WHERE id = %s", (first.case_id,))
+            assert cursor.fetchone()[0] == 1
+    finally:
+        one.close()
+        two.close()
+
+    assert second.replayed is True
+    assert second.case_id == first.case_id
+
+
+# --- both undecided overlaps refuse, and leave nothing behind --------------
+
+
+def test_both_undecided_overlaps_refuse_and_write_nothing(db: psycopg.Connection) -> None:
+    """`PLS-080`: the refusal is a property of execution, and it is complete."""
+    for trigger_id, key, state, prepare in (
+        ("MATERIAL_CHANGE_DETECTED", "o1", "PAUSED_USER", False),
+        ("RELEVANCE_LOST", "o2", "PAUSED_USER", True),
+    ):
+        case_id = seed_case(db, state=state)
+        if prepare:  # the second overlap needs the case to have entered Planning
+            with db.cursor() as cursor:
+                cursor.execute(
+                    """
+                    INSERT INTO state_transition
+                      (id, case_id, event_id, from_state, to_state, guard_results_ref,
+                       case_version_before, case_version_after)
+                    VALUES (%s, %s, %s, 'FACT_UNKNOWN_MAPPING', 'EXPERIMENT_PLANNING', '[]', 1, 2)
+                    """,
+                    (uuid7(), case_id, _seed_event(cursor, case_id)),
+                )
+                cursor.execute("UPDATE case_record SET case_version = 2 WHERE id = %s", (case_id,))
+            db.commit()
+
+        events_before = count(db, "SELECT count(*) FROM event WHERE case_id = %s", (case_id,))
+        transitions_before = count(
+            db, "SELECT count(*) FROM state_transition WHERE case_id = %s", (case_id,)
+        )
+
+        with pytest.raises(AmbiguousRule):
+            execute_trigger(
+                db,
+                TriggerCommand(
+                    trigger_id=trigger_id,
+                    actor_type="system",
+                    idempotency_key=key,
+                    case_id=case_id,
+                    expected_case_version=2 if prepare else 1,
+                ),
+            )
+
+        assert (
+            count(db, "SELECT count(*) FROM event WHERE case_id = %s", (case_id,)) == events_before
+        )
+        assert (
+            count(db, "SELECT count(*) FROM state_transition WHERE case_id = %s", (case_id,))
+            == transitions_before
+        )
+        assert count(db, "SELECT count(*) FROM command_receipt WHERE case_id = %s", (case_id,)) == 0

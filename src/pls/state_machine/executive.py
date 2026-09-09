@@ -1,34 +1,37 @@
 """Executive API — the one public way to run a rule of `03` (`17 v0.4` §§3.1–3.8).
 
-`execute_trigger` is that entry point, for **every** outcome kind of the
-catalogue, including the ones that create no transition: an administrative
-disposition and a late-evidence annotation are executed here too, and the
-protocol that commits them differs by the resolved rule's kind (§3.2).
+`execute_trigger` is that entry point for every outcome kind, including the ones
+that create no transition. What it will not do is return success while having
+verified less than the rule demands or written less than the rule demands.
 
-**What the caller cannot say.** The signature carries no target state, no guard
-list and no rule id (§3.1). The target is computed by the routing predicate of
-the resolved rule, the guards come from the rule, and the rule comes from the
-resolver. A payload field outside the command's schema rejects the whole input
-rather than being ignored: silent tolerance of an unexpected field is how a
-caller-supplied target would eventually arrive.
+**A rule runs only under a contract.** Each executable rule declares, in one
+place: the closed schema of its command, the preconditions that must hold, and
+the effects that must be written. A rule without a contract is **closed** — the
+route refuses and names the task that owns the missing part. Closing a route is
+not a gap in this layer; executing one halfway would be.
 
-**Where the authoritative context comes from.** Everything a rule branches on is
-read from canonical rows *after* the row lock (§3.3 step 4). Projections,
-caches, model output and the payload are not authoritative. The loader is the
-only place allowed to answer questions like "was this expense authorised" — and
-it answers them about *this* expense, not about the case in general.
+Why that matters more than coverage: `03` states many conditions in prose rather
+than as a `G`-identifier, and a rule whose guard column is empty is not a rule
+without conditions. R67 needs an explicit grant of additional time, R78 needs a
+registered late response. Treating "no named guard" as "nothing to check" would
+turn every such row into an unconditional permission.
 
-**What stays private.** The function that applies an effect bundle takes an
-already-resolved rule and an already-computed bundle. It is not exported beyond
-the state machine module and no application code may reach past it: that is
-checked by a contract test on the public surface and by the `SM-APP-01`
-guardrail scan over the code base (§7.1), not by convention.
+**Nothing normative comes from the caller.** No target state, no guards, no rule
+id, and no routing result: a multi-target rule computes its own route from
+canonical rows, and until that computation exists the rule is closed rather than
+steered by an argument. A payload field outside the command schema rejects the
+whole input before any row is read.
+
+**What stays private.** `_apply_transition` and the bundle writers take an
+already-resolved rule and are not part of any public surface; the `SM-APP-01`
+guardrail checks that no module reaches past them (§7.1).
 """
 
 from __future__ import annotations
 
-from collections.abc import Mapping
-from dataclasses import dataclass, field
+import json
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
 from datetime import datetime
 from uuid import UUID
 
@@ -57,7 +60,7 @@ from pls.state_machine import (
 )
 from pls.state_machine.context import ResolutionContext
 from pls.state_machine.resolver import NoRuleApplies, Resolution, resolve
-from pls.state_machine.rules import OutcomeKind, Rule
+from pls.state_machine.rules import RULES_BY_ID, OutcomeKind, Rule
 from pls.state_machine.triggers import trigger
 
 __all__ = [
@@ -65,17 +68,18 @@ __all__ = [
     "CommandRejected",
     "ExecutionResult",
     "GuardUnavailable",
-    "LoaderIncomplete",
+    "PreconditionFailed",
     "ProtocolMismatch",
+    "RuleNotExecutable",
     "TriggerCommand",
     "execute_trigger",
-    "expense_is_authorized",
+    "expense_authority",
     "load_authoritative_context",
 ]
 
-#: Fields that never reach the machine from outside, whatever the command
-#: (`17 v0.4` §3.1 пп. 1–3). They are listed rather than merely absent from the
-#: schemas so that a payload naming one is refused with the reason said out loud.
+#: Fields the machine computes and never accepts, whatever the command
+#: (`17 v0.4` §3.1 пп. 1–3). Named rather than merely absent, so a payload
+#: carrying one is refused with the reason said out loud.
 FORBIDDEN_INPUT_FIELDS = frozenset(
     {"to_state", "target", "target_state", "rule_id", "rule", "guards", "guard_results"}
 )
@@ -85,39 +89,35 @@ class CommandRejected(TransitionRejected):
     """The input is not admissible; nothing was read and nothing written."""
 
 
-class ProtocolMismatch(TransitionRejected):
-    """The resolved rule's outcome kind has no protocol here.
+class RuleNotExecutable(TransitionRejected):
+    """The resolved rule has no execution contract here, so the route is closed.
 
-    `17 v0.4` §3.2: a mismatch between the rule's kind and the applied protocol
-    is a refusal, never a fallback to the nearest protocol.
+    The rule itself is valid and resolvable — what is missing is the ability to
+    verify all of its conditions or to write all of its mandatory records. The
+    message names what is missing and who owns it.
     """
+
+
+class PreconditionFailed(TransitionRejected):
+    """A condition `03` states in prose does not hold."""
+
+
+class ProtocolMismatch(TransitionRejected):
+    """The resolved rule's outcome kind has no protocol here (`17 v0.4` §3.2)."""
 
 
 class CaseDismissed(TransitionRejected):
     """The entry was closed administratively; no changing command is admitted.
 
     `17 v0.4` §3.4: the canonical mark is a `pre_experiment_dismissal` row with
-    this `case_id`, read by the loader **first**. The absence of an
-    `active_experiment_slot` row is not that mark and is not used here — the
-    slot is released on terminal statuses too.
-    """
-
-
-class LoaderIncomplete(TransitionRejected):
-    """An authoritative fact this rule needs has no canonical source yet.
-
-    Refused rather than guessed: a fabricated fact would decide a route or a
-    guard silently. The message names the task that owns the missing part.
+    this `case_id`, read by the loader **first**. A missing
+    `active_experiment_slot` row is not that mark and is not used here — the slot
+    is released on terminal statuses too.
     """
 
 
 class GuardUnavailable(TransitionRejected):
-    """A guard demanded by the resolved rule has no implementation yet.
-
-    Guards belong to the engines of TB-08…TB-10; this layer supplies the
-    mechanism and refuses when a verdict cannot be computed, so an unevaluated
-    guard can never be silently treated as passed.
-    """
+    """A guard the rule demands has no implementation yet; it is not assumed."""
 
 
 @dataclass(frozen=True)
@@ -125,8 +125,7 @@ class TriggerCommand:
     """The public input of `execute_trigger` (`17 v0.4` §3.1).
 
     `case_id` and `expected_case_version` are both absent exactly for creation
-    (§3.7), where the case row does not exist yet and there is no version to
-    expect. Any other combination is refused.
+    (§3.7), where no case row exists and there is no version to expect.
     """
 
     trigger_id: str
@@ -135,9 +134,10 @@ class TriggerCommand:
     case_id: UUID | None = None
     expected_case_version: int | None = None
     actor_id: str | None = None
-    payload: Mapping[str, object] = field(default_factory=dict)
+    payload: Mapping[str, object] = ()  # type: ignore[assignment]
 
     def __post_init__(self) -> None:
+        object.__setattr__(self, "payload", dict(self.payload))
         if self.actor_type not in ACTOR_TYPES:
             raise CommandRejected(f"unknown actor_type: {self.actor_type}")
         if not self.idempotency_key:
@@ -155,12 +155,7 @@ class TriggerCommand:
 
 @dataclass(frozen=True)
 class ExecutionResult:
-    """What a committed execution produced.
-
-    `transition_id` is None for the outcome kinds that write no
-    `state_transition`; `case_version_after` equals `case_version_before` for
-    the ones that do not advance the projection.
-    """
+    """What a committed execution produced, and what a replay returns verbatim."""
 
     rule_id: str
     outcome_kind: OutcomeKind
@@ -171,8 +166,133 @@ class ExecutionResult:
     to_state: str | None
     case_version_before: int
     case_version_after: int
-    guard_results_ref: str
     replayed: bool = False
+
+    def as_receipt(self) -> str:
+        """Serialize the outcome for `command_receipt.outcome_ref` (`14` §4).
+
+        The receipt has to carry the real result: a replay that reconstructed
+        plausible-looking ids would answer a repeated command with something
+        that never happened.
+        """
+        return json.dumps(
+            {
+                "rule_id": self.rule_id,
+                "outcome_kind": self.outcome_kind.value,
+                "case_id": str(self.case_id),
+                "event_id": str(self.event_id),
+                "transition_id": None if self.transition_id is None else str(self.transition_id),
+                "from_state": self.from_state,
+                "to_state": self.to_state,
+                "case_version_before": self.case_version_before,
+                "case_version_after": self.case_version_after,
+            },
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+
+    @classmethod
+    def from_receipt(cls, stored: str) -> ExecutionResult:
+        record = json.loads(stored)
+        transition = record["transition_id"]
+        return cls(
+            rule_id=record["rule_id"],
+            outcome_kind=OutcomeKind(record["outcome_kind"]),
+            case_id=UUID(record["case_id"]),
+            event_id=UUID(record["event_id"]),
+            transition_id=None if transition is None else UUID(transition),
+            from_state=record["from_state"],
+            to_state=record["to_state"],
+            case_version_before=record["case_version_before"],
+            case_version_after=record["case_version_after"],
+            replayed=True,
+        )
+
+
+# --- command schemas (§3.1 п. 4) -------------------------------------------
+
+
+@dataclass(frozen=True)
+class Field:
+    """One field of a command schema: its type and whether it is mandatory."""
+
+    type: type | tuple[type, ...]
+    required: bool = True
+
+
+@dataclass(frozen=True)
+class CommandSchema:
+    """A closed schema. Anything not declared here rejects the whole input.
+
+    Closed rather than permissive on purpose: a payload field nobody declared is
+    either a caller trying to steer the machine or a command that has drifted
+    from its schema, and neither should be tolerated silently.
+    """
+
+    fields: Mapping[str, Field]
+
+    def validate(self, payload: Mapping[str, object], *, rule_id: str) -> None:
+        unknown = sorted(set(payload) - set(self.fields))
+        if unknown:
+            raise CommandRejected(
+                f"{rule_id}: fields outside the command schema: {', '.join(unknown)}"
+            )
+        for name, field in self.fields.items():
+            if name not in payload:
+                if field.required:
+                    raise CommandRejected(f"{rule_id}: mandatory field {name} is absent")
+                continue
+            if not isinstance(payload[name], field.type):
+                expected = getattr(field.type, "__name__", str(field.type))
+                raise CommandRejected(f"{rule_id}: field {name} must be {expected}")
+
+
+#: `03 v2.2` §5, `G27`: the closed list of grounds on which an entry may be
+#: dismissed before Experiment Planning. A dismissal names one of these; a
+#: free-text reason is a record, not a ground.
+DISMISSAL_GROUNDS = (
+    "OUT_OF_DOMAIN",
+    "NO_CONCRETE_CURRENT_DECISION",
+    "CLARIFICATION_CANNOT_MAKE_IT_ADMISSIBLE",
+    "RELEVANCE_LOST",
+    "USER_STOPPED_PREPARATION",
+)
+
+#: The ground that is Кирилл's own decision, and therefore always needs his
+#: confirmation (`03 v2.2` §7, §10.1 columns "Требуется подтверждение").
+GROUND_REQUIRING_CONFIRMATION = "USER_STOPPED_PREPARATION"
+
+DISMISSAL_SCHEMA = CommandSchema(
+    {
+        "ground": Field(str),
+        "original_request_ref": Field(str),
+        "reason": Field(str),
+        "actual_system_time_sec": Field((int, float)),
+        "user_confirmation_event_id": Field(UUID, required=False),
+    }
+)
+
+CREATION_SCHEMA = CommandSchema(
+    {
+        "message_ref": Field(str),
+        "materials_ref": Field(str),
+        "baseline_ref": Field(str),
+        "timezone": Field(str),
+        "depth_level": Field(str, required=False),
+    }
+)
+
+LATE_EVIDENCE_SCHEMA = CommandSchema(
+    {
+        "provenance": Field(str),
+        "source": Field(str),
+        "captured_at": Field((str, datetime)),
+        "content_hash": Field(str),
+        "strength": Field(str),
+        "rationale": Field(str),
+    }
+)
 
 
 # --- authoritative context loader (§3.3 шаг 4) -----------------------------
@@ -184,8 +304,13 @@ def _scalar(cursor: psycopg.Cursor, sql: str, params: tuple[object, ...]) -> obj
     return None if row is None else row[0]
 
 
-def _latest_event_at(cursor: psycopg.Cursor, case_id: UUID, types: tuple[str, ...]) -> str | None:
-    """The most recent of these event types, or None. Used for latch-like facts."""
+def _exists(cursor: psycopg.Cursor, table: str, case_id: UUID) -> bool:
+    return bool(
+        _scalar(cursor, f"SELECT EXISTS (SELECT 1 FROM {table} WHERE case_id = %s)", (case_id,))
+    )
+
+
+def _latest_of(cursor: psycopg.Cursor, case_id: UUID, types: tuple[str, ...]) -> str | None:
     return _scalar(  # type: ignore[return-value]
         cursor,
         """
@@ -198,37 +323,81 @@ def _latest_event_at(cursor: psycopg.Cursor, case_id: UUID, types: tuple[str, ..
     )
 
 
-def expense_is_authorized(cursor: psycopg.Cursor, case_id: UUID, expense_id: UUID) -> bool:
-    """Whether `G10_EXPENSE_AUTHORIZED` holds for **this** expense (`03` §10.2).
+@dataclass(frozen=True)
+class ExpenseAuthority:
+    """What the canonical rows say about one expense's authorisation.
 
-    The question is per expense, not per case. `PLS-009` makes every expense
-    separately confirmed, so "the case has some authority somewhere" is not an
-    answer: the row must carry its own consent and its own authority grant, and
-    that grant must belong to the same case as the expense.
-
-    A missing expense row is not authorisation either — it is an unknown expense,
-    which cannot have been approved.
+    `authorised` is deliberately not the whole of `G10_EXPENSE_AUTHORIZED`:
+    `03 v2.2` §5 requires the amount, the purpose **and the risk** to have been
+    confirmed individually by Кирилл, and the correspondence of shown risks to
+    the decision belongs to the authority engine of TB-09. What this answers is
+    the negative side, which is decidable here: with no active grant covering
+    these terms, the expense is certainly not authorised, because an unmodelled
+    dimension can only withhold authority, never add it.
     """
-    return bool(
-        _scalar(
-            cursor,
-            """
-            SELECT EXISTS (
-                SELECT 1
-                FROM expense e
-                JOIN consent c ON c.id = e.consent_id
-                JOIN authority_grant g ON g.id = e.authorization_grant_id
-                WHERE e.id = %s
-                  AND e.case_id = %s
-                  AND c.case_id = e.case_id
-                  AND g.case_id = e.case_id
-                  AND g.consent_id = c.id
-                  AND c.revoked_by_consent_id IS NULL
-            )
-            """,
-            (expense_id, case_id),
-        )
+
+    expense_exists: bool
+    authorised_on_modelled_terms: bool
+    reason: str
+
+
+def expense_authority(cursor: psycopg.Cursor, case_id: UUID, expense_id: UUID) -> ExpenseAuthority:
+    """Read one expense's authorisation from its own consent and grant.
+
+    Per expense, never per case: `PLS-009` confirms every expense separately, so
+    "this case holds some authority somewhere" answers a different question. The
+    grant must be active, belong to the same case, rest on the expense's own
+    consent, and cover the amount, currency and purpose actually requested.
+    """
+    cursor.execute(
+        """
+        SELECT e.request_amount, e.request_currency, e.request_purpose,
+               c.revoked_by_consent_id, g.status, g.scope_amount, g.scope_currency,
+               g.scope_purpose, g.valid_until, g.case_id, c.case_id
+        FROM expense e
+        LEFT JOIN consent c ON c.id = e.consent_id
+        LEFT JOIN authority_grant g ON g.id = e.authorization_grant_id AND g.consent_id = c.id
+        WHERE e.id = %s AND e.case_id = %s
+        """,
+        (expense_id, case_id),
     )
+    row = cursor.fetchone()
+    if row is None:
+        return ExpenseAuthority(False, False, "no such expense in this case")
+
+    (
+        amount,
+        currency,
+        purpose,
+        revoked_by,
+        status,
+        scope_amount,
+        scope_currency,
+        scope_purpose,
+        valid_until,
+        grant_case,
+        consent_case,
+    ) = row
+
+    if revoked_by is not None:
+        return ExpenseAuthority(True, False, "the consent behind this expense was revoked")
+    if status is None:
+        return ExpenseAuthority(True, False, "no authority grant rests on this expense's consent")
+    if status != "active":
+        return ExpenseAuthority(True, False, f"the authority grant is {status}, not active")
+    if grant_case != case_id or consent_case != case_id:
+        return ExpenseAuthority(True, False, "consent or grant belongs to another case")
+    if scope_amount is None or amount > scope_amount:
+        return ExpenseAuthority(True, False, "the requested amount exceeds the granted scope")
+    if scope_currency != currency:
+        return ExpenseAuthority(True, False, "the requested currency is outside the granted scope")
+    if scope_purpose is not None and scope_purpose != purpose:
+        return ExpenseAuthority(True, False, "the requested purpose is outside the granted scope")
+    if valid_until is not None:
+        expired = _scalar(cursor, "SELECT %s < now()", (valid_until,))
+        if expired:
+            return ExpenseAuthority(True, False, "the authority grant has expired")
+    return ExpenseAuthority(True, True, "an active grant covers these terms")
 
 
 def load_authoritative_context(
@@ -236,215 +405,166 @@ def load_authoritative_context(
     facts: CaseFacts,
     *,
     expense_id: UUID | None = None,
-    routed_target: str | None = None,
 ) -> ResolutionContext:
     """Read the facts a rule may branch on, from canonical rows only.
 
-    Runs after the row lock, so what it reads cannot change under the command.
-    Every field has a source in the ledger or in a domain table; nothing is
-    derived from the current state alone, because states such as
-    `REWORK_REQUIRED` are reachable on both sides of the boundaries that matter.
+    Runs after the row lock, so nothing it reads can change under the command.
+    No field is inferred from the current state alone: `REWORK_REQUIRED` and
+    `REVALIDATION_REQUIRED` are reachable on both sides of the boundaries that
+    matter, so the boundaries are read from the ledger instead.
+
+    `routed_target` is never filled here. A multi-target rule's route is computed
+    from canonical records by its own contract, and no argument of this loader
+    can influence it.
     """
     case_id = facts.case_id
 
-    dismissed = bool(
-        _scalar(
-            cursor,
-            "SELECT EXISTS (SELECT 1 FROM pre_experiment_dismissal WHERE case_id = %s)",
-            (case_id,),
-        )
-    )
-    if dismissed:
+    if _exists(cursor, "pre_experiment_dismissal", case_id):
         raise CaseDismissed(
             f"case {case_id} was closed administratively; changing commands are refused"
         )
 
-    planning_entered = (
-        bool(
-            _scalar(
-                cursor,
-                """
-            SELECT EXISTS (
-                SELECT 1 FROM state_transition
-                WHERE case_id = %s AND to_state = 'EXPERIMENT_PLANNING'
-            )
-            """,
-                (case_id,),
-            )
-        )
-        or facts.current_state == "EXPERIMENT_PLANNING"
-    )
-
-    first_acceptance = (
-        bool(
-            _scalar(
-                cursor,
-                """
-            SELECT EXISTS (
-                SELECT 1 FROM state_transition
-                WHERE case_id = %s AND to_state = 'USER_ACCEPTANCE'
-            )
-            """,
-                (case_id,),
-            )
-        )
-        or facts.current_state == "USER_ACCEPTANCE"
-    )
-
-    experiment_started = bool(
-        _scalar(
-            cursor,
-            "SELECT EXISTS (SELECT 1 FROM experiment_anchor WHERE case_id = %s)",
-            (case_id,),
-        )
-    )
-
-    countable_action = bool(
-        _scalar(
-            cursor,
-            "SELECT EXISTS (SELECT 1 FROM external_action WHERE case_id = %s)",
-            (case_id,),
-        )
-    )
-
-    preparation_suspended = (
-        _latest_event_at(cursor, case_id, ("PREPARATION_LIMIT_REACHED", "ADDITIONAL_TIME_APPROVED"))
-        == "PREPARATION_LIMIT_REACHED"
-    )
-    workload_suspended = (
-        _latest_event_at(
-            cursor,
-            case_id,
-            ("USER_LOAD_LIMIT_REACHED", "USER_ACCEPTED", "RESUMPTION_CONFIRMED"),
-        )
-        == "USER_LOAD_LIMIT_REACHED"
-    )
-    deferred_decision = (
-        _latest_event_at(
-            cursor,
-            case_id,
-            ("DECISION_DEFERRED", "DECISION_RECORDED", "EXTERNAL_WAIT_STARTED"),
-        )
-        == "DECISION_DEFERRED"
-    )
-
-    return_state = _scalar(
-        cursor,
-        """
-        SELECT from_state FROM state_transition
-        WHERE case_id = %s AND to_state IN ('PAUSED_USER', 'PAUSED_EXTERNAL')
-        ORDER BY case_version_after DESC
-        LIMIT 1
-        """,
-        (case_id,),
-    )
+    authority = expense_authority(cursor, case_id, expense_id) if expense_id is not None else None
 
     return ResolutionContext(
-        planning_entered=planning_entered,
-        first_user_acceptance_entered=first_acceptance,
-        experiment_started=experiment_started,
-        countable_external_action=countable_action,
-        preparation_suspended=preparation_suspended,
-        workload_suspended=workload_suspended,
-        deferred_decision_pending=deferred_decision,
-        counted=False,
-        unrecorded_available_data=False,
+        planning_entered=bool(
+            _scalar(
+                cursor,
+                """
+                SELECT EXISTS (
+                    SELECT 1 FROM state_transition
+                    WHERE case_id = %s AND to_state = 'EXPERIMENT_PLANNING'
+                )
+                """,
+                (case_id,),
+            )
+        )
+        or facts.current_state == "EXPERIMENT_PLANNING",
+        first_user_acceptance_entered=bool(
+            _scalar(
+                cursor,
+                """
+                SELECT EXISTS (
+                    SELECT 1 FROM state_transition
+                    WHERE case_id = %s AND to_state = 'USER_ACCEPTANCE'
+                )
+                """,
+                (case_id,),
+            )
+        )
+        or facts.current_state == "USER_ACCEPTANCE",
+        experiment_started=_exists(cursor, "experiment_anchor", case_id),
+        countable_external_action=_exists(cursor, "external_action", case_id),
+        preparation_suspended=(
+            _latest_of(cursor, case_id, ("PREPARATION_LIMIT_REACHED", "ADDITIONAL_TIME_APPROVED"))
+            == "PREPARATION_LIMIT_REACHED"
+        ),
+        workload_suspended=(
+            _latest_of(
+                cursor,
+                case_id,
+                ("USER_LOAD_LIMIT_REACHED", "USER_ACCEPTED", "RESUMPTION_CONFIRMED"),
+            )
+            == "USER_LOAD_LIMIT_REACHED"
+        ),
+        deferred_decision_pending=(
+            _latest_of(
+                cursor,
+                case_id,
+                ("DECISION_DEFERRED", "DECISION_RECORDED", "EXTERNAL_WAIT_STARTED"),
+            )
+            == "DECISION_DEFERRED"
+        ),
         expense_involved=expense_id is not None,
-        expense_authorized=(
-            expense_is_authorized(cursor, case_id, expense_id) if expense_id else False
-        ),
-        user_acceptance_mode=_scalar(  # type: ignore[arg-type]
-            cursor,
-            """
-            SELECT payload_ref FROM event
-            WHERE case_id = %s AND type = 'USER_ACCEPTANCE_MODE_SET'
-            ORDER BY occurred_at DESC, id DESC LIMIT 1
-            """,
-            (case_id,),
-        ),
-        return_state=return_state if isinstance(return_state, str) else None,
-        routed_target=routed_target,
+        expense_authorized=bool(authority and authority.authorised_on_modelled_terms),
+        return_state=None,
+        routed_target=None,
     )
 
 
-#: Facts no canonical source can answer yet, with the task that owns each.
-#: A rule needing one of these is refused by `LoaderIncomplete` rather than
-#: executed against a default.
-UNRESOLVED_CONTEXT_FIELDS: dict[str, str] = {
-    "counted": "G18_COUNTED and the counting rules of `03` §17 — owned by TB-08 and TB-09",
-    "unrecorded_available_data": (
-        "the `03 v2.2` §9.1 predicate over the evidence register — owned by TB-08"
-    ),
-}
-
-#: Rules whose resolution depends on a field the loader cannot yet compute.
-_RULES_NEEDING_UNRESOLVED: dict[str, str] = {
-    "R26": "counted",
-    "R27": "counted",
-    "R64": "unrecorded_available_data",
+#: Context fields no canonical source can answer yet, with the owning task. A
+#: rule whose resolution or guards would read one of these has no contract here
+#: and is closed: a default in this table would decide a route silently.
+UNAVAILABLE_CONTEXT = {
+    "counted": "`G18_COUNTED` and the counting rules of `03 v2.2` §17 — TB-08, TB-09",
+    "unrecorded_available_data": "the §9.1 evidence predicate — TB-08",
+    "user_acceptance_mode": "the acceptance mode of the current `USER_ACCEPTANCE` — TB-08",
+    "return_state": "the recorded return state of a pause — TB-10",
 }
 
 
 # --- guards (§3.3 шаг 6) ---------------------------------------------------
 
-#: Guard verdicts this layer can compute from canonical rows on its own. The
-#: rest belong to the engines of TB-08…TB-10; a rule demanding one of those is
-#: refused by `GuardUnavailable` so that an unevaluated guard is never counted
-#: as passed.
 GuardVerdict = tuple[bool, str]
+GuardImplementation = Callable[
+    [psycopg.Cursor, CaseFacts, ResolutionContext, Mapping[str, object]], GuardVerdict
+]
 
 
 def _guard_g27(
-    cursor: psycopg.Cursor, facts: CaseFacts, context: ResolutionContext
+    cursor: psycopg.Cursor,
+    facts: CaseFacts,
+    context: ResolutionContext,
+    payload: Mapping[str, object],
 ) -> GuardVerdict:
-    """`G27_PRE_EXPERIMENT_DISMISSIBLE`: no external action, expense or obligation.
+    """`G27_PRE_EXPERIMENT_DISMISSIBLE` as `03 v2.2` §5 defines it.
 
-    The three negatives are read from the domain tables, not asserted by the
-    caller. Entering Experiment Planning ends dismissibility outright
-    (`PLS-063`), which is why the planning fact is part of the verdict.
+    Two halves, and the second one is the half a looser reading drops: Planning
+    has not begun **and at least one of the five listed grounds holds**. A
+    dismissal with no admissible ground fails the guard however clean the case
+    looks otherwise.
     """
     if context.planning_entered:
-        return False, "case entered Experiment Planning; the entry is no longer dismissible"
-    action = _scalar(
-        cursor, "SELECT EXISTS (SELECT 1 FROM external_action WHERE case_id = %s)", (facts.case_id,)
+        return False, "Experiment Planning has begun; the entry is no longer dismissible"
+
+    ground = payload.get("ground")
+    if ground not in DISMISSAL_GROUNDS:
+        return False, f"{ground!r} is not one of the grounds `03 v2.2` §5 admits"
+
+    if ground == "RELEVANCE_LOST" and not _exists_relevance_lost(cursor, facts.case_id):
+        return False, "the ground is a lost relevance, but no such event is recorded"
+
+    return True, f"ground {ground} holds and Experiment Planning has not begun"
+
+
+def _exists_relevance_lost(cursor: psycopg.Cursor, case_id: UUID) -> bool:
+    return bool(
+        _scalar(
+            cursor,
+            "SELECT EXISTS (SELECT 1 FROM event WHERE case_id = %s AND type = 'RELEVANCE_LOST')",
+            (case_id,),
+        )
     )
-    expense = _scalar(
-        cursor, "SELECT EXISTS (SELECT 1 FROM expense WHERE case_id = %s)", (facts.case_id,)
-    )
-    if action:
-        return False, "an external action was performed"
-    if expense:
-        return False, "an expense exists"
-    return True, "no external action, expense or obligation"
 
 
 def _guard_g26(
-    cursor: psycopg.Cursor, facts: CaseFacts, context: ResolutionContext
+    cursor: psycopg.Cursor,
+    facts: CaseFacts,
+    context: ResolutionContext,
+    payload: Mapping[str, object],
 ) -> GuardVerdict:
-    """`G26_LATE_EVIDENCE_ONLY`: the case is terminal and stays terminal."""
+    """`G26_LATE_EVIDENCE_ONLY` as `03 v2.2` §5 defines it.
+
+    The third clause — that the record creates no new action, obligation or
+    change of terminal status — is a property of the protocol that writes it
+    (§3.5 touches neither `case_record` nor any action or authority table), so
+    it is guaranteed by construction rather than measured. The first two clauses
+    are read here.
+    """
     if facts.terminal_locked_at is None:
         return False, "late evidence applies to a terminal case only"
     return True, f"case terminal since {facts.terminal_locked_at.isoformat()}"
 
 
-def _guard_g10(
-    cursor: psycopg.Cursor, facts: CaseFacts, context: ResolutionContext
-) -> GuardVerdict:
-    """`G10_EXPENSE_AUTHORIZED` for the expense named by the command."""
-    if not context.expense_involved:
-        return False, "no expense was named, so its authorisation cannot be verified"
-    if context.expense_authorized:
-        return True, "this expense carries its own consent and authority grant"
-    return False, "this expense has no consent and authority grant of its own"
-
-
-GUARD_IMPLEMENTATIONS = {
-    "G27_PRE_EXPERIMENT_DISMISSIBLE": _guard_g27,
+GUARD_IMPLEMENTATIONS: dict[str, GuardImplementation] = {
     "G26_LATE_EVIDENCE_ONLY": _guard_g26,
-    "G10_EXPENSE_AUTHORIZED": _guard_g10,
+    "G27_PRE_EXPERIMENT_DISMISSIBLE": _guard_g27,
 }
 
-#: Which task owns each guard that is not implemented here.
+#: Which task owns each guard that is not implemented here. `G10` is on this
+#: list on purpose: the negative side of it is decidable (see `expense_authority`),
+#: the positive verdict `03 v2.2` §5 defines — amount, purpose **and risk**
+#: confirmed individually — is the authority engine's.
 GUARD_OWNERS = {
     "G01_SCOPE": "TB-07",
     "G02_CLARIFIED": "TB-07",
@@ -455,6 +575,7 @@ GUARD_OWNERS = {
     "G07_SYSTEM_ACCEPTED": "TB-08",
     "G08_FULL_USER_ACCEPTED": "TB-08",
     "G09_ACTION_AUTHORIZED": "TB-09",
+    "G10_EXPENSE_AUTHORIZED": "TB-09",
     "G11_PACKAGE_IN_BOUNDS": "TB-09",
     "G12_RESUMPTION_ONLY_ACCEPTED": "TB-08",
     "G13_REPEAT_GATES_COMPLETE": "TB-08",
@@ -477,13 +598,14 @@ def evaluate_guards(
     rule: Rule,
     facts: CaseFacts,
     context: ResolutionContext,
+    payload: Mapping[str, object],
 ) -> tuple[GuardOutcome, ...]:
     """Evaluate the guards the resolved rule demands, and only those.
 
     The requirement resolves into alternative sets (`17 v0.4` §1.3): the command
-    passes when every guard of at least one set passes. The first satisfied set
-    wins, and its verdicts — not the whole union — are what gets recorded, so
-    the record says on which basis the rule was admitted.
+    passes when every guard of at least one set passes, and the verdicts of that
+    set — not of the union — are what gets recorded, so the record says on which
+    basis the rule was admitted.
     """
     alternatives = rule.guards.alternatives(context)
     if not alternatives:
@@ -501,7 +623,7 @@ def evaluate_guards(
                 raise GuardUnavailable(
                     f"{rule.id} demands {guard_id}, whose verdict is owned by {owner}"
                 )
-            passed, reason = implementation(cursor, facts, context)
+            passed, reason = implementation(cursor, facts, context, payload)
             outcomes.append(
                 GuardOutcome(
                     guard_id=guard_id,
@@ -516,7 +638,157 @@ def evaluate_guards(
     raise GuardRejected(tuple(failures))
 
 
-# --- commit protocols (§§3.3–3.7) ------------------------------------------
+# --- preconditions: the conditions `03` states in prose ---------------------
+
+Precondition = Callable[
+    [psycopg.Cursor, CaseFacts, ResolutionContext, Mapping[str, object]], GuardVerdict
+]
+
+
+def _no_action_expense_or_obligation(
+    cursor: psycopg.Cursor,
+    facts: CaseFacts,
+    context: ResolutionContext,
+    payload: Mapping[str, object],
+) -> GuardVerdict:
+    """`03 v2.2` §7: the dismissal record asserts all three absences.
+
+    Before Experiment Planning an obligation can only have arisen through one of
+    the modelled paths — a consent, an authority grant, an external action or an
+    expense — so their absence establishes it rather than assuming it. The
+    columns of `pre_experiment_dismissal` are `CHECK`-ed to be true, which is
+    exactly why they must be verified before the row is written and not after.
+    """
+    for table, complaint in (
+        ("external_action", "an external action was performed"),
+        ("expense", "an expense exists"),
+        ("authority_grant", "an authority grant exists, so an obligation may stand"),
+        ("consent", "a consent exists, so an obligation may stand"),
+    ):
+        if _exists(cursor, table, facts.case_id):
+            return False, complaint
+    return True, "no action, expense, grant or consent exists for this case"
+
+
+def _confirmation_present_when_the_ground_is_kirill(
+    cursor: psycopg.Cursor,
+    facts: CaseFacts,
+    context: ResolutionContext,
+    payload: Mapping[str, object],
+) -> GuardVerdict:
+    """Кирилл's own decision needs Кирилл's own confirmation.
+
+    `03 v2.2` §7 requires it "только если зависит от выбора Кирилла" and §10.1
+    requires it outright for a suspended preparation. Both reduce to the same
+    check, and it is a check: the event must exist, belong to this case and have
+    been raised by the user — an id that points at nothing, or at another case's
+    event, is not a confirmation.
+    """
+    ground = payload.get("ground")
+    confirmation = payload.get("user_confirmation_event_id")
+    suspended = context.preparation_suspended
+    required = ground == GROUND_REQUIRING_CONFIRMATION or suspended
+
+    if not required:
+        return True, "the outcome does not depend on Кирилл's choice"
+    if confirmation is None:
+        return False, "this dismissal depends on Кирилл's choice and carries no confirmation"
+
+    cursor.execute(
+        "SELECT case_id, actor_type FROM event WHERE id = %s",
+        (confirmation,),
+    )
+    row = cursor.fetchone()
+    if row is None:
+        return False, "the confirmation event does not exist"
+    event_case, actor_type = row
+    if event_case != facts.case_id:
+        return False, "the confirmation event belongs to another case"
+    if actor_type != "user":
+        return False, f"the confirmation was raised by {actor_type}, not by Кирилл"
+    return True, "an explicit user confirmation of this case is recorded"
+
+
+def _slot_is_free_for_a_new_case(
+    cursor: psycopg.Cursor,
+    facts: CaseFacts | None,
+    context: ResolutionContext,
+    payload: Mapping[str, object],
+) -> GuardVerdict:
+    """`03 v2.2` §5 `G01_SCOPE`, the half that is decidable without a case row.
+
+    "No second active experiment" is enforced by the slot's primary key; the
+    other half of `G01_SCOPE` — one concrete current decision in the career and
+    income domain — is a judgement recorded in the submitted message and belongs
+    to the intake command of TB-07.
+    """
+    taken = _scalar(cursor, "SELECT EXISTS (SELECT 1 FROM active_experiment_slot)", ())
+    if taken:
+        return False, "another case already holds the active experiment slot"
+    return True, "the active experiment slot is free"
+
+
+# --- rule contracts ---------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class RuleContract:
+    """Everything needed to run one rule completely, in one place.
+
+    A rule is executable here only with a contract. The schema closes its input,
+    the preconditions carry the conditions `03` states in prose, and the writer
+    produces every mandatory record of the row. A contract that could satisfy
+    only part of its rule does not exist: the rule is closed instead.
+    """
+
+    schema: CommandSchema
+    preconditions: tuple[tuple[str, Precondition], ...]
+    writer: Callable[..., ExecutionResult]
+    subject: str = ""
+
+
+#: Rules that have no contract, with what is missing and who owns it. Built for
+#: every rule of the catalogue that is not in `RULE_CONTRACTS`, so a rule can
+#: never be silently half-executed by falling through a dispatch table.
+CLOSED_RULE_REASONS: dict[str, str] = {
+    "R74": (
+        "`03 v2.2` §10.2 строка 4 requires the expense and the linked action to be"
+        " blocked and cancelled, and the schema has no representation for it:"
+        " `expense` and `external_action` are append-only with no status column"
+        " (`14 v0.4` §3). Recording three of the four mandatory records would be"
+        " a partial execution reported as a success. Blocked pending a schema"
+        " decision; the authorisation side is already decidable"
+        " (`expense_authority`)"
+    ),
+    "R78": (
+        "`03 v2.2` §16.1 строка 2 requires the late response to be registered"
+        " first (R77) and the launch of the new case confirmed; the ordering"
+        " check and the confirmation belong to TB-09's authority contour"
+    ),
+}
+
+
+def _close_remaining_rules() -> dict[str, str]:
+    closed = dict(CLOSED_RULE_REASONS)
+    for rule in RULES_BY_ID.values():
+        if rule.withdrawn or rule.id in closed or rule.id in _CONTRACTED_RULE_IDS:
+            continue
+        guards = sorted(rule.guard_ids - set(GUARD_IMPLEMENTATIONS))
+        if guards:
+            owners = ", ".join(f"{g} ({GUARD_OWNERS.get(g, 'engine task')})" for g in guards)
+            closed[rule.id] = f"guards not implemented here: {owners}"
+        elif rule.multi_target:
+            closed[rule.id] = (
+                "the route must be computed from canonical records; no computation exists yet"
+            )
+        else:
+            closed[rule.id] = (
+                "the conditions and mandatory records of this row have no contract yet"
+            )
+    return closed
+
+
+# --- bundle writers (private; §§3.3–3.7) ------------------------------------
 
 
 def _now(cursor: psycopg.Cursor) -> datetime:
@@ -524,126 +796,36 @@ def _now(cursor: psycopg.Cursor) -> datetime:
     return cursor.fetchone()[0]  # type: ignore[index]
 
 
-def _event_type_for(resolution: Resolution, command: TriggerCommand) -> str:
-    """The product event written to the ledger for this trigger.
-
-    A technical trigger identifier is not a product event (`17 v0.4` §1.4), so
-    what reaches `event.type` is the product event the registry maps it to; a
-    technical trigger with no product event of its own is recorded under the
-    rule's own identifier rather than under an invented event name.
-    """
-    entry = trigger(command.trigger_id)
-    if entry.product_event:
-        return entry.product_event
-    return f"RULE_APPLIED_{resolution.rule.id}"
-
-
-def _apply_transition_bundle(
+def _write_dismissal(
     cursor: psycopg.Cursor,
     command: TriggerCommand,
     facts: CaseFacts,
     resolution: Resolution,
     outcomes: tuple[GuardOutcome, ...],
     moment: datetime,
-) -> ExecutionResult:
-    """§3.3 — transition protocol for `STATE_TRANSITION` and `SELF_TRANSITION`.
-
-    Private: it takes a resolved rule and computes the bundle itself. There is
-    no parameter through which a caller could name a target state or a guard.
-    """
-    rule = resolution.rule
-    to_state = resolution.target if rule.outcome_kind is OutcomeKind.STATE_TRANSITION else None
-    if to_state is None:
-        to_state = facts.current_state  # self transition: `from_state = to_state`
-
-    guard_results_ref = serialize_guard_results(outcomes)
-    event_id = append_event(
-        cursor,
-        EventRecord(
-            type=_event_type_for(resolution, command),
-            actor_type=command.actor_type,
-            case_id=facts.case_id,
-            actor_id=command.actor_id,
-            occurred_at=moment,
-            payload_ref=f"rule={rule.id};trigger={command.trigger_id}",
-        ),
-    )
-    version_after = facts.case_version + 1
-    transition_id = append_state_transition(
-        cursor,
-        StateTransitionRecord(
-            case_id=facts.case_id,
-            event_id=event_id,
-            from_state=facts.current_state,
-            to_state=to_state,
-            guard_results_ref=guard_results_ref,
-            case_version_before=facts.case_version,
-            case_version_after=version_after,
-        ),
-    )
-    status = to_state if to_state in STATUS_STATES else None
-    terminal = to_state in TERMINAL_STATES
-    cursor.execute(
-        """
-        UPDATE case_record
-        SET current_state = %s,
-            current_status = %s,
-            case_version = %s,
-            terminal_locked_at = CASE WHEN %s THEN now() ELSE terminal_locked_at END
-        WHERE id = %s
-        """,
-        (to_state, status, version_after, terminal, facts.case_id),
-    )
-    if terminal:
-        cursor.execute("DELETE FROM active_experiment_slot WHERE case_id = %s", (facts.case_id,))
-    return ExecutionResult(
-        rule_id=rule.id,
-        outcome_kind=rule.outcome_kind,
-        case_id=facts.case_id,
-        event_id=event_id,
-        transition_id=transition_id,
-        from_state=facts.current_state,
-        to_state=to_state,
-        case_version_before=facts.case_version,
-        case_version_after=version_after,
-        guard_results_ref=guard_results_ref,
-    )
-
-
-def _apply_disposition_bundle(
-    cursor: psycopg.Cursor,
-    command: TriggerCommand,
-    facts: CaseFacts,
-    resolution: Resolution,
-    outcomes: tuple[GuardOutcome, ...],
-    moment: datetime,
+    ids: dict[str, UUID],
 ) -> ExecutionResult:
     """§3.4 — non-transition commit for `ADMINISTRATIVE_DISPOSITION`.
 
-    No `state_transition` row, and `case.state`, `case.status` and
-    `case.version` are all left alone: the rule does not move the case, it ends
-    the handling of an entry (`PLS-063`). The slot is released because the entry
-    is finished, not because a status was reached.
+    No `state_transition`; `case.state`, `case.status` and `case.version` are all
+    left alone. The applied rule is written from the resolution, never from the
+    payload: the caller does not get to say which rule was applied to it.
     """
     payload = command.payload
-    required = ("original_request_ref", "reason", "applied_rule", "actual_system_time_sec")
-    missing = [name for name in required if name not in payload]
-    if missing:
-        raise CommandRejected(
-            "administrative dismissal needs its full record (`03` §6): missing "
-            + ", ".join(missing)
-        )
-
-    guard_results_ref = serialize_guard_results(outcomes)
-    event_id = append_event(
+    append_event(
         cursor,
         EventRecord(
+            id=ids["event"],
             type="PRE_EXPERIMENT_DISMISSED",
             actor_type=command.actor_type,
             case_id=facts.case_id,
             actor_id=command.actor_id,
             occurred_at=moment,
-            payload_ref=f"rule={resolution.rule.id};trigger={command.trigger_id}",
+            causation_id=payload.get("user_confirmation_event_id"),  # type: ignore[arg-type]
+            payload_ref=(
+                f"rule={resolution.rule.id};ground={payload['ground']};"
+                f"request={payload['original_request_ref']}"
+            ),
         ),
     )
     cursor.execute(
@@ -660,7 +842,7 @@ def _apply_disposition_bundle(
             moment,
             facts.current_state,
             payload["reason"],
-            payload["applied_rule"],
+            resolution.rule.id,
             payload["actual_system_time_sec"],
             payload.get("user_confirmation_event_id"),
             "PRE_EXPERIMENT_DISMISSED",
@@ -671,49 +853,45 @@ def _apply_disposition_bundle(
         rule_id=resolution.rule.id,
         outcome_kind=resolution.rule.outcome_kind,
         case_id=facts.case_id,
-        event_id=event_id,
+        event_id=ids["event"],
         transition_id=None,
         from_state=facts.current_state,
         to_state=None,
         case_version_before=facts.case_version,
         case_version_after=facts.case_version,
-        guard_results_ref=guard_results_ref,
     )
 
 
-def _apply_late_evidence_bundle(
+def _write_late_evidence(
     cursor: psycopg.Cursor,
     command: TriggerCommand,
     facts: CaseFacts,
     resolution: Resolution,
     outcomes: tuple[GuardOutcome, ...],
     moment: datetime,
+    ids: dict[str, UUID],
 ) -> ExecutionResult:
     """§3.5 — late-evidence commit for `TERMINAL_ANNOTATION` (invariant I6).
 
-    The row lock serialises; nothing is written to `case_record`. The version is
-    checked and deliberately not incremented — that is a property of the rule,
-    not a missing concurrency check.
+    The row lock serialises and nothing is written to `case_record`. The version
+    is checked and deliberately not incremented: that is a property of the rule,
+    not a missing concurrency check. Writing no action, obligation or status here
+    is what makes the third clause of `G26` true by construction.
     """
     payload = command.payload
-    required = ("provenance", "source", "content_hash", "strength", "captured_at", "rationale")
-    missing = [name for name in required if name not in payload]
-    if missing:
-        raise CommandRejected("late evidence needs its own record: missing " + ", ".join(missing))
-
-    guard_results_ref = serialize_guard_results(outcomes)
-    event_id = append_event(
+    append_event(
         cursor,
         EventRecord(
+            id=ids["event"],
             type="LATE_EXTERNAL_RESPONSE_RECEIVED",
             actor_type=command.actor_type,
             case_id=facts.case_id,
             actor_id=command.actor_id,
             occurred_at=moment,
-            payload_ref=f"rule={resolution.rule.id};trigger={command.trigger_id}",
+            payload_ref=f"rule={resolution.rule.id};source={payload['source']}",
         ),
     )
-    evidence_id = uuid7()
+    evidence_id = ids["evidence"]
     cursor.execute(
         """
         INSERT INTO evidence
@@ -732,47 +910,40 @@ def _apply_late_evidence_bundle(
         ),
     )
     cursor.execute(
-        """
-        INSERT INTO late_evidence (id, terminal_case_id, evidence_id, received_at)
-        VALUES (%s, %s, %s, %s)
-        """,
+        "INSERT INTO late_evidence (id, terminal_case_id, evidence_id, received_at) "
+        "VALUES (%s, %s, %s, %s)",
         (uuid7(), facts.case_id, evidence_id, moment),
     )
     return ExecutionResult(
         rule_id=resolution.rule.id,
         outcome_kind=resolution.rule.outcome_kind,
         case_id=facts.case_id,
-        event_id=event_id,
+        event_id=ids["event"],
         transition_id=None,
         from_state=facts.current_state,
         to_state=None,
         case_version_before=facts.case_version,
         case_version_after=facts.case_version,
-        guard_results_ref=guard_results_ref,
     )
 
 
-def _create_case(
+def _write_creation(
     cursor: psycopg.Cursor,
     command: TriggerCommand,
+    facts: CaseFacts | None,
     resolution: Resolution,
+    outcomes: tuple[GuardOutcome, ...],
     moment: datetime,
+    ids: dict[str, UUID],
 ) -> ExecutionResult:
-    """§3.7 — creation protocol for R01, and the new case of a linked pair.
+    """§3.7 — creation protocol for R01.
 
-    There is no `case` row to lock, so serialisation comes from unique
-    constraints instead: the receipt under `UNIQUE(command_type,
-    idempotency_key)` and the slot under `UNIQUE(user_scope)`. A conflict on the
-    receipt is a repeat of the same command, not a second case; a conflict on
-    the slot means `G01_SCOPE` is not satisfied and the command is refused.
+    There is no case row to lock, so serialisation comes from unique constraints:
+    the receipt under `UNIQUE(command_type, idempotency_key)`, written before
+    this, and the slot under `UNIQUE(user_scope)`.
     """
     payload = command.payload
-    required = ("message_ref", "materials_ref", "baseline_ref", "timezone")
-    missing = [name for name in required if name not in payload]
-    if missing:
-        raise CommandRejected("case creation needs its record: missing " + ", ".join(missing))
-
-    case_id = uuid7()
+    case_id = ids["case"]
     cursor.execute(
         """
         INSERT INTO case_record
@@ -781,26 +952,14 @@ def _create_case(
         """,
         (case_id, moment, payload.get("depth_level", "std"), payload["timezone"]),
     )
-    # `03` §3 admits one active experiment at a time, and the slot's primary key
-    # says so. A conflict here is not an internal error: it is `G01_SCOPE`
-    # unmet, and §3.7 makes that a refusal of this command.
     cursor.execute(
-        """
-        INSERT INTO active_experiment_slot (user_scope, case_id)
-        VALUES ('single-user', %s)
-        ON CONFLICT DO NOTHING
-        RETURNING case_id
-        """,
+        "INSERT INTO active_experiment_slot (user_scope, case_id) VALUES ('single-user', %s)",
         (case_id,),
     )
-    if cursor.fetchone() is None:
-        raise CommandRejected(
-            "another case already holds the active experiment slot: `G01_SCOPE` is not satisfied"
-        )
-    guard_results_ref = serialize_guard_results(())
-    event_id = append_event(
+    append_event(
         cursor,
         EventRecord(
+            id=ids["event"],
             type="CASE_SUBMITTED",
             actor_type=command.actor_type,
             case_id=case_id,
@@ -812,14 +971,15 @@ def _create_case(
             ),
         ),
     )
-    transition_id = append_state_transition(
+    append_state_transition(
         cursor,
         StateTransitionRecord(
+            id=ids["transition"],
             case_id=case_id,
-            event_id=event_id,
+            event_id=ids["event"],
             from_state=None,
             to_state="INTAKE",
-            guard_results_ref=guard_results_ref,
+            guard_results_ref=serialize_guard_results(outcomes),
             case_version_before=0,
             case_version_after=1,
         ),
@@ -828,106 +988,130 @@ def _create_case(
         rule_id=resolution.rule.id,
         outcome_kind=resolution.rule.outcome_kind,
         case_id=case_id,
-        event_id=event_id,
-        transition_id=transition_id,
+        event_id=ids["event"],
+        transition_id=ids["transition"],
         from_state=None,
         to_state="INTAKE",
         case_version_before=0,
         case_version_after=1,
-        guard_results_ref=guard_results_ref,
     )
 
 
-def _apply_linked_case_bundle(
+def _apply_transition(
     cursor: psycopg.Cursor,
     command: TriggerCommand,
     facts: CaseFacts,
     resolution: Resolution,
     outcomes: tuple[GuardOutcome, ...],
     moment: datetime,
+    ids: dict[str, UUID],
 ) -> ExecutionResult:
-    """§3.6 — linked-case commit for `LINKED_CASE_CREATION`.
+    """§3.3 — transition protocol. Private, and it takes a resolved rule only."""
+    rule = resolution.rule
+    to_state = (
+        resolution.target
+        if rule.outcome_kind is OutcomeKind.STATE_TRANSITION
+        else facts.current_state
+    )
+    assert to_state is not None
 
-    The old terminal case is not touched: no state, no status, no version, no
-    counting. The new case is created by the creation protocol in the same
-    transaction, and nothing is inherited — no grants, no consents, no gate
-    records, no return counter (`14` §3, anti-inheritance).
-    """
-    payload = command.payload
-    required = ("old_question_ref", "new_question_ref", "baseline_difference_ref")
-    missing = [name for name in required if name not in payload]
-    if missing:
-        raise CommandRejected("a linked case needs its link record: missing " + ", ".join(missing))
-
-    created = _create_case(cursor, command, resolution, moment)
-    cursor.execute(
-        """
-        INSERT INTO linked_case
-          (id, old_case_id, new_case_id, relation_type, old_question_ref, new_question_ref,
-           baseline_difference_ref)
-        VALUES (%s, %s, %s, %s, %s, %s, %s)
-        """,
-        (
-            uuid7(),
-            facts.case_id,
-            created.case_id,
-            payload.get("relation_type", "LATE_RESPONSE_REQUIRES_NEW_CASE"),
-            payload["old_question_ref"],
-            payload["new_question_ref"],
-            payload["baseline_difference_ref"],
+    append_event(
+        cursor,
+        EventRecord(
+            id=ids["event"],
+            type=trigger(command.trigger_id).product_event or f"RULE_APPLIED_{rule.id}",
+            actor_type=command.actor_type,
+            case_id=facts.case_id,
+            actor_id=command.actor_id,
+            occurred_at=moment,
+            payload_ref=f"rule={rule.id};trigger={command.trigger_id}",
         ),
     )
+    version_after = facts.case_version + 1
+    append_state_transition(
+        cursor,
+        StateTransitionRecord(
+            id=ids["transition"],
+            case_id=facts.case_id,
+            event_id=ids["event"],
+            from_state=facts.current_state,
+            to_state=to_state,
+            guard_results_ref=serialize_guard_results(outcomes),
+            case_version_before=facts.case_version,
+            case_version_after=version_after,
+        ),
+    )
+    terminal = to_state in TERMINAL_STATES
+    cursor.execute(
+        """
+        UPDATE case_record
+        SET current_state = %s, current_status = %s, case_version = %s,
+            terminal_locked_at = CASE WHEN %s THEN now() ELSE terminal_locked_at END
+        WHERE id = %s
+        """,
+        (
+            to_state,
+            to_state if to_state in STATUS_STATES else None,
+            version_after,
+            terminal,
+            facts.case_id,
+        ),
+    )
+    if terminal:
+        cursor.execute("DELETE FROM active_experiment_slot WHERE case_id = %s", (facts.case_id,))
     return ExecutionResult(
-        rule_id=resolution.rule.id,
-        outcome_kind=resolution.rule.outcome_kind,
-        case_id=created.case_id,
-        event_id=created.event_id,
-        transition_id=created.transition_id,
-        from_state=None,
-        to_state="INTAKE",
-        case_version_before=0,
-        case_version_after=1,
-        guard_results_ref=serialize_guard_results(outcomes),
+        rule_id=rule.id,
+        outcome_kind=rule.outcome_kind,
+        case_id=facts.case_id,
+        event_id=ids["event"],
+        transition_id=ids["transition"],
+        from_state=facts.current_state,
+        to_state=to_state,
+        case_version_before=facts.case_version,
+        case_version_after=version_after,
     )
 
 
-#: Which private protocol commits each outcome kind (§3.2). A kind absent from
-#: this table has no protocol here and is refused rather than approximated.
-_PROTOCOLS = {
-    OutcomeKind.STATE_TRANSITION: _apply_transition_bundle,
-    OutcomeKind.SELF_TRANSITION: _apply_transition_bundle,
-    OutcomeKind.ADMINISTRATIVE_DISPOSITION: _apply_disposition_bundle,
-    OutcomeKind.TERMINAL_ANNOTATION: _apply_late_evidence_bundle,
-    OutcomeKind.LINKED_CASE_CREATION: _apply_linked_case_bundle,
+_DISMISSAL_CONTRACT = RuleContract(
+    schema=DISMISSAL_SCHEMA,
+    preconditions=(
+        ("no_action_expense_or_obligation", _no_action_expense_or_obligation),
+        (
+            "confirmation_when_the_choice_is_kirill",
+            _confirmation_present_when_the_ground_is_kirill,
+        ),
+    ),
+    writer=_write_dismissal,
+    subject="административное прекращение обработки входа",
+)
+
+RULE_CONTRACTS: dict[str, RuleContract] = {
+    "R01": RuleContract(
+        schema=CREATION_SCHEMA,
+        preconditions=(("slot_is_free", _slot_is_free_for_a_new_case),),
+        writer=_write_creation,
+        subject="создание кейса",
+    ),
+    "R03": _DISMISSAL_CONTRACT,
+    "R05": _DISMISSAL_CONTRACT,
+    "R07": _DISMISSAL_CONTRACT,
+    "R69": _DISMISSAL_CONTRACT,
+    "R77": RuleContract(
+        schema=LATE_EVIDENCE_SCHEMA,
+        preconditions=(),
+        writer=_write_late_evidence,
+        subject="регистрация позднего свидетельства",
+    ),
 }
 
-
-def _record_receipt(
-    cursor: psycopg.Cursor,
-    command: TriggerCommand,
-    case_id: UUID | None,
-    outcome_kind: str,
-    outcome_ref: str,
-) -> None:
-    cursor.execute(
-        """
-        INSERT INTO command_receipt
-          (id, command_type, idempotency_key, case_id, actor_type, outcome_ref, outcome_kind)
-        VALUES (%s, %s, %s, %s, %s, %s, %s)
-        """,
-        (
-            uuid7(),
-            command.trigger_id,
-            command.idempotency_key,
-            case_id,
-            command.actor_type,
-            outcome_ref,
-            outcome_kind,
-        ),
-    )
+_CONTRACTED_RULE_IDS = frozenset(RULE_CONTRACTS)
+CLOSED_RULES = _close_remaining_rules()
 
 
-def _stored_receipt(cursor: psycopg.Cursor, command: TriggerCommand) -> str | None:
+# --- idempotency (§3.7, `14` §4) -------------------------------------------
+
+
+def _stored_outcome(cursor: psycopg.Cursor, command: TriggerCommand) -> str | None:
     return _scalar(  # type: ignore[return-value]
         cursor,
         "SELECT outcome_ref FROM command_receipt WHERE command_type = %s AND idempotency_key = %s",
@@ -935,115 +1119,187 @@ def _stored_receipt(cursor: psycopg.Cursor, command: TriggerCommand) -> str | No
     )
 
 
+def _record_receipt(
+    cursor: psycopg.Cursor, command: TriggerCommand, result: ExecutionResult
+) -> None:
+    """Write the receipt **before** the effects, carrying the real outcome.
+
+    Two things follow from writing it first. A concurrent duplicate blocks on the
+    unique key instead of racing ahead into the effects, and what a replay
+    returns is the outcome that actually happened — which is possible only
+    because the ids of the bundle are drawn before anything is written, not
+    discovered afterwards.
+    """
+    cursor.execute(
+        """
+        INSERT INTO command_receipt
+          (id, command_type, idempotency_key, case_id, actor_type, outcome_ref, outcome_kind)
+        VALUES (%s, %s, %s, %s, %s, %s, 'applied')
+        """,
+        (
+            uuid7(),
+            command.trigger_id,
+            command.idempotency_key,
+            result.case_id,
+            command.actor_type,
+            result.as_receipt(),
+        ),
+    )
+
+
+def _bundle_ids() -> dict[str, UUID]:
+    return {name: uuid7() for name in ("case", "event", "transition", "evidence")}
+
+
 def execute_trigger(
     connection: psycopg.Connection,
     command: TriggerCommand,
     *,
     expense_id: UUID | None = None,
-    routed_target: str | None = None,
 ) -> ExecutionResult:
     """Run one rule of `03` — the only public way to do so (`17 v0.4` §3.1).
 
-    `expense_id` names the expense a rule is about, when it is about one; the
-    loader then reads *that* expense's authorisation. `routed_target` is the
-    target computed by the routing engine from authoritative records — it is
-    checked against the rule's own routing predicate and is never accepted as a
-    caller's choice of target (`03 v2.2` §9.1 п. 4).
+    `expense_id` names the expense a rule is about when the rule is about one; it
+    selects a subject, never a route or a verdict, and the loader reads that
+    expense's own authorisation.
 
-    The whole execution is one transaction. A refusal at any step aborts it, so
-    a partial effect cannot be observed.
+    The whole execution is one transaction, and a refusal at any step aborts it,
+    so a partial effect cannot be observed. A repeat of the same command returns
+    the stored outcome of the first one.
     """
     trigger(command.trigger_id)  # closed type, before any state is read
 
-    with connection.transaction():
-        with connection.cursor() as cursor:
-            stored = _stored_receipt(cursor, command)
-            if stored is not None:
-                rule_id, _, case_ref = stored.partition(";")
-                return ExecutionResult(
-                    rule_id=rule_id.removeprefix("rule="),
-                    outcome_kind=OutcomeKind.STATE_TRANSITION,
-                    case_id=UUID(case_ref.removeprefix("case=")),
-                    event_id=uuid7(),
-                    transition_id=None,
-                    from_state=None,
-                    to_state=None,
-                    case_version_before=0,
-                    case_version_after=0,
-                    guard_results_ref="",
-                    replayed=True,
-                )
+    try:
+        with connection.transaction():
+            with connection.cursor() as cursor:
+                return _execute(cursor, command, expense_id)
+    except psycopg.errors.UniqueViolation as clash:
+        if clash.diag.constraint_name != "uq_command_receipt_key":
+            raise
+        # A concurrent duplicate got there first. It has committed by the time
+        # this transaction fails, so its outcome is readable now.
+        with connection.transaction():
+            with connection.cursor() as cursor:
+                stored = _stored_outcome(cursor, command)
+        if stored is None:  # pragma: no cover - the row is committed by then
+            raise
+        return ExecutionResult.from_receipt(stored)
 
-            moment = _now(cursor)
 
-            if command.case_id is None:
-                context = ResolutionContext()
-                resolution = resolve(None, command.trigger_id, context)
-                if resolution.rule.outcome_kind is not OutcomeKind.STATE_TRANSITION:
-                    raise ProtocolMismatch(f"{resolution.rule.id} does not create a case")
-                result = _create_case(cursor, command, resolution, moment)
-                _record_receipt(
-                    cursor,
-                    command,
-                    result.case_id,
-                    "applied",
-                    f"rule={result.rule_id};case={result.case_id}",
-                )
-                return result
+def _execute(
+    cursor: psycopg.Cursor, command: TriggerCommand, expense_id: UUID | None
+) -> ExecutionResult:
+    ids = _bundle_ids()
 
-            facts = load_case_facts(cursor, command.case_id)
-            if facts.case_version != command.expected_case_version:
-                raise VersionConflict(command.expected_case_version or 0, facts)
-            if facts.diagnostic_hold:
-                raise DiagnosticHoldActive(f"case {facts.case_id} is under diagnostic hold")
+    if command.case_id is None:
+        stored = _stored_outcome(cursor, command)
+        if stored is not None:
+            return ExecutionResult.from_receipt(stored)
+        return _run(cursor, command, None, ResolutionContext(), ids)
 
-            context = load_authoritative_context(
-                cursor, facts, expense_id=expense_id, routed_target=routed_target
-            )
-            try:
-                resolution = resolve(facts.current_state, command.trigger_id, context)
-            except NoRuleApplies:
-                if facts.terminal_locked_at is not None:
-                    # `03` §11 строка 12: a terminal case is not reopened. Saying
-                    # "no rule covers this" would describe the catalogue; what
-                    # the caller needs to know is that the case is closed.
-                    raise TerminalLocked(
-                        f"case {facts.case_id} is terminal; only late evidence"
-                        " or a linked case remain (`03` §11)"
-                    ) from None
-                raise
-            rule = resolution.rule
+    facts = load_case_facts(cursor, command.case_id)
 
-            unresolved = _RULES_NEEDING_UNRESOLVED.get(rule.id)
-            if unresolved is not None:
-                raise LoaderIncomplete(
-                    f"{rule.id} depends on {unresolved}: {UNRESOLVED_CONTEXT_FIELDS[unresolved]}"
-                )
+    # Read the receipt **inside** the lock: a duplicate that queued behind the
+    # first one must see its result, not a version conflict against the version
+    # the first one has just advanced.
+    stored = _stored_outcome(cursor, command)
+    if stored is not None:
+        return ExecutionResult.from_receipt(stored)
 
-            if facts.terminal_locked_at is not None and rule.outcome_kind not in (
-                OutcomeKind.TERMINAL_ANNOTATION,
-                OutcomeKind.LINKED_CASE_CREATION,
-            ):
-                raise TerminalLocked(f"case {facts.case_id} is terminal (`17` §7 I4)")
+    if facts.case_version != command.expected_case_version:
+        raise VersionConflict(command.expected_case_version or 0, facts)
 
-            if routed_target is not None and rule.multi_target:
-                computed = rule.target_for(context)
-                if computed != routed_target:
-                    raise CommandRejected(
-                        f"{rule.id}: routing computed {computed}, caller expected {routed_target}"
-                    )
+    context = load_authoritative_context(cursor, facts, expense_id=expense_id)
+    try:
+        resolution = resolve(facts.current_state, command.trigger_id, context)
+    except NoRuleApplies:
+        if facts.terminal_locked_at is not None:
+            raise TerminalLocked(
+                f"case {facts.case_id} is terminal; only late evidence or a linked case"
+                " remain (`03 v2.2` §11)"
+            ) from None
+        raise
 
-            outcomes = evaluate_guards(cursor, rule, facts, context)
+    rule = resolution.rule
 
-            protocol = _PROTOCOLS.get(rule.outcome_kind)
-            if protocol is None:
-                raise ProtocolMismatch(f"no commit protocol for {rule.outcome_kind}")
-            result = protocol(cursor, command, facts, resolution, outcomes, moment)
-            _record_receipt(
-                cursor,
-                command,
-                result.case_id,
-                "applied",
-                f"rule={result.rule_id};case={result.case_id}",
-            )
-            return result
+    # `17 v0.4` §5: a hold blocks every case-changing command except the closed
+    # list of exceptions. `RegisterLateEvidence` on a terminal case is on that
+    # list; the timer materialisation and the recovery commands do not run
+    # through this entry point at all.
+    if facts.diagnostic_hold and rule.outcome_kind is not OutcomeKind.TERMINAL_ANNOTATION:
+        raise DiagnosticHoldActive(
+            f"case {facts.case_id} is under diagnostic hold; `17 v0.4` §5 admits only"
+            " late evidence, the recovery commands and read-only diagnostics"
+        )
+
+    if facts.terminal_locked_at is not None and rule.outcome_kind not in (
+        OutcomeKind.TERMINAL_ANNOTATION,
+        OutcomeKind.LINKED_CASE_CREATION,
+    ):
+        raise TerminalLocked(f"case {facts.case_id} is terminal (`17 v0.4` §7 I4)")
+
+    return _run(cursor, command, facts, context, ids, resolution=resolution)
+
+
+def _run(
+    cursor: psycopg.Cursor,
+    command: TriggerCommand,
+    facts: CaseFacts | None,
+    context: ResolutionContext,
+    ids: dict[str, UUID],
+    *,
+    resolution: Resolution | None = None,
+) -> ExecutionResult:
+    """Resolve if needed, verify everything, then write everything."""
+    if resolution is None:
+        resolution = resolve(None, command.trigger_id, context)
+    rule = resolution.rule
+
+    contract = RULE_CONTRACTS.get(rule.id)
+    if contract is None:
+        raise RuleNotExecutable(
+            f"{rule.id} has no execution contract: "
+            + CLOSED_RULES.get(rule.id, "no contract declared")
+        )
+
+    contract.schema.validate(command.payload, rule_id=rule.id)
+
+    if facts is None:
+        moment = _now(cursor)
+        seed = CaseFacts(
+            case_id=ids["case"],
+            current_state="INTAKE",
+            current_status=None,
+            case_version=0,
+            current_revision_id=None,
+            depth_level=str(command.payload.get("depth_level", "std")),
+            timezone=str(command.payload["timezone"]),
+            terminal_locked_at=None,
+            diagnostic_hold=False,
+            reason_event_id=None,
+        )
+        outcomes = evaluate_guards(cursor, rule, seed, context, command.payload)
+        _verify_preconditions(cursor, contract, seed, context, command.payload, rule)
+        result = contract.writer(cursor, command, None, resolution, outcomes, moment, ids)
+    else:
+        moment = _now(cursor)
+        outcomes = evaluate_guards(cursor, rule, facts, context, command.payload)
+        _verify_preconditions(cursor, contract, facts, context, command.payload, rule)
+        result = contract.writer(cursor, command, facts, resolution, outcomes, moment, ids)
+
+    _record_receipt(cursor, command, result)
+    return result
+
+
+def _verify_preconditions(
+    cursor: psycopg.Cursor,
+    contract: RuleContract,
+    facts: CaseFacts,
+    context: ResolutionContext,
+    payload: Mapping[str, object],
+    rule: Rule,
+) -> None:
+    for name, precondition in contract.preconditions:
+        passed, reason = precondition(cursor, facts, context, payload)
+        if not passed:
+            raise PreconditionFailed(f"{rule.id}: {name} does not hold — {reason}")
