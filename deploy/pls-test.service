@@ -1,0 +1,24 @@
+# Brings the test deployment up on boot and keeps it up.
+#
+# The per-process restart policy belongs to compose (`restart: unless-stopped`);
+# this unit exists only so that a reboot of the host restarts the stack. It is
+# `oneshot` with `RemainAfterExit` because `docker compose up -d` returns once
+# the containers are running — the unit tracks the stack's presence, not a
+# foreground process.
+
+[Unit]
+Description=Personal Leverage System (test deployment)
+Requires=docker.service
+After=docker.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+WorkingDirectory=/opt/pls/deploy
+ExecStart=/usr/bin/docker compose -f compose.deploy.yaml --env-file .env up -d --wait
+ExecStop=/usr/bin/docker compose -f compose.deploy.yaml --env-file .env down
+TimeoutStartSec=300
+
+[Install]
+WantedBy=multi-user.target
