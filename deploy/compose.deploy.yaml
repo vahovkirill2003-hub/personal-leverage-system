@@ -86,6 +86,15 @@ services:
         condition: service_healthy
     logging: *journald
 
+networks:
+  default:
+    name: pls-test
+    ipam:
+      config:
+        # A fixed subnet so the egress rules can name this project and only this
+        # project. Change it here and in PLS_TEST_SUBNET together.
+        - subnet: ${PLS_TEST_SUBNET:-172.31.240.0/24}
+
 volumes:
   pls-test-pgdata:
     name: pls-test-pgdata
