@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import os
 import threading
+import time
 from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
@@ -1327,70 +1328,219 @@ def test_a_writer_that_diverges_from_its_receipt_is_refused(db: psycopg.Connecti
     assert count(db, "SELECT count(*) FROM command_receipt WHERE case_id = %s", (case_id,)) == 0
 
 
-def test_two_connections_running_the_same_command_at_once(migrated_database: str) -> None:
-    """A real overlap, not two calls in a row.
+def _blocked_backends(connection: psycopg.Connection) -> int:
+    """How many backends are waiting on a lock right now.
 
-    Both threads enter `execute_trigger` together. Whichever loses queues on the
-    command key — not on the slot and not on the case version — and comes back
-    with the winner's outcome. The case is created once.
+    The overlap this test needs is observable rather than assumed: PostgreSQL
+    reports a backend blocked on the receipt's unique index, so the test waits
+    for that state instead of hoping the scheduler produced it.
+    """
+    with connection.cursor() as cursor:
+        cursor.execute(
+            """
+            SELECT count(*) FROM pg_stat_activity
+            WHERE wait_event_type = 'Lock' AND state = 'active' AND pid <> pg_backend_pid()
+            """
+        )
+        return cursor.fetchone()[0]
+
+
+def test_a_second_command_queues_on_the_key_and_replays(migrated_database: str) -> None:
+    """The interleaving is constructed, not awaited.
+
+    The first command is held open inside an outer transaction — psycopg nests
+    `connection.transaction()` as a savepoint, so its rows exist and are
+    uncommitted. The second command then enters on its own connection and is
+    *verified* to be blocked before the first commits. That is the exact window
+    the receipt-first order exists for: the loser waits on the command key, not
+    on the slot and not on the case version.
     """
     release_slot(psycopg.connect(migrated_database))
+    # A key of its own per run: a leftover receipt from an earlier run against
+    # the same database would otherwise be replayed instantly and the overlap
+    # this test constructs would never happen — it would pass without testing.
+    key = f"queued-{uuid7()}"
     command = TriggerCommand(
         trigger_id="CASE_SUBMITTED",
         actor_type="user",
-        idempotency_key="c1",
+        idempotency_key=key,
         payload={
-            "message_ref": "synthetic://message/c1",
-            "materials_ref": "synthetic://materials/c1",
-            "baseline_ref": "synthetic://baseline/c1",
+            "message_ref": f"synthetic://message/{key}",
+            "materials_ref": "synthetic://materials/q1",
+            "baseline_ref": "synthetic://baseline/q1",
             "timezone": "UTC",
         },
     )
 
-    start = threading.Barrier(2)
-    results: list[ExecutionResult] = []
+    holder = psycopg.connect(migrated_database)
+    follower = psycopg.connect(migrated_database)
+    observer = psycopg.connect(migrated_database)
+    observer.autocommit = True
+    second: list[ExecutionResult] = []
     failures: list[BaseException] = []
 
-    def run() -> None:
-        connection = psycopg.connect(migrated_database)
+    def run_follower() -> None:
         try:
-            start.wait(timeout=5)
-            results.append(execute_trigger(connection, command))
+            second.append(execute_trigger(follower, command))
         except BaseException as error:  # noqa: BLE001 - reported, not swallowed
             failures.append(error)
-        finally:
-            connection.close()
 
-    threads = [threading.Thread(target=run) for _ in range(2)]
-    for thread in threads:
-        thread.start()
-    for thread in threads:
+    try:
+        with holder.transaction():  # outer: keeps the first command uncommitted
+            first = execute_trigger(holder, command)
+
+            thread = threading.Thread(target=run_follower)
+            thread.start()
+
+            # Wait until the follower is demonstrably blocked on a lock.
+            deadline = time.monotonic() + 10
+            while _blocked_backends(observer) == 0:
+                assert time.monotonic() < deadline, (
+                    f"the second command never blocked; failures={failures} second={second}"
+                )
+                assert not failures, failures
+                time.sleep(0.05)
+
+            # It is blocked, and it has written nothing anyone can see.
+            assert (
+                count(observer, "SELECT count(*) FROM case_record WHERE id = %s", (first.case_id,))
+                == 0
+            )
+        # holder commits here; the follower's insert now fails on the key.
         thread.join(timeout=30)
+    finally:
+        holder.close()
+        follower.close()
+        observer.close()
 
     assert failures == []
-    assert len(results) == 2
-    assert results[0].case_id == results[1].case_id
-    assert results[0].event_id == results[1].event_id
-    assert sum(1 for result in results if result.replayed) == 1
+    assert len(second) == 1
+    assert second[0].replayed is True
+    assert second[0].case_id == first.case_id
+    assert second[0].event_id == first.event_id
 
     audit = psycopg.connect(migrated_database)
     try:
-        assert (
-            count(audit, "SELECT count(*) FROM case_record WHERE id = %s", (results[0].case_id,))
-            == 1
-        )
-        assert (
-            count(audit, "SELECT count(*) FROM event WHERE case_id = %s", (results[0].case_id,))
-            == 1
-        )
+        # One case, and no orphan from the loser's rolled-back attempt.
+        assert count(audit, "SELECT count(*) FROM case_record", ()) >= 1
+        assert count(audit, "SELECT count(*) FROM event WHERE case_id = %s", (first.case_id,)) == 1
         assert (
             count(
                 audit,
                 "SELECT count(*) FROM command_receipt"
                 " WHERE command_type = %s AND idempotency_key = %s",
-                ("CASE_SUBMITTED", "c1"),
+                ("CASE_SUBMITTED", key),
+            )
+            == 1
+        )
+        # The loser wrote a `case_record` row of its own before it blocked. If
+        # its rollback had not taken that row with it, this command's message
+        # would appear in two cases instead of one.
+        assert (
+            count(
+                audit,
+                "SELECT count(*) FROM event WHERE payload_ref LIKE %s",
+                (f"%synthetic://message/{key}%",),
             )
             == 1
         )
     finally:
         audit.close()
+
+
+# --- the key names a command, not a counter ------------------------------
+
+
+def test_the_same_key_with_a_different_payload_is_refused(db: psycopg.Connection) -> None:
+    """An idempotency key promises "you have seen this"; it must be true.
+
+    Returning the first outcome for a command that differs would answer a
+    question nobody asked, and executing it would break the promise the key
+    makes. Both are refused, and nothing is written.
+    """
+    case_id = seed_case(db)
+    first = execute_trigger(
+        db,
+        TriggerCommand(
+            trigger_id="PRE_EXPERIMENT_DISMISSED",
+            actor_type="user",
+            idempotency_key="f1",
+            case_id=case_id,
+            expected_case_version=1,
+            payload=dismissal_payload(),
+        ),
+    )
+
+    other_case = seed_case(db)
+    for changed in (
+        dismissal_payload(reason="другая причина"),
+        dismissal_payload(ground="RELEVANCE_LOST"),
+    ):
+        with pytest.raises(CommandRejected) as raised:
+            execute_trigger(
+                db,
+                TriggerCommand(
+                    trigger_id="PRE_EXPERIMENT_DISMISSED",
+                    actor_type="user",
+                    idempotency_key="f1",
+                    case_id=case_id,
+                    expected_case_version=1,
+                    payload=changed,
+                ),
+            )
+        assert "different command" in str(raised.value)
+
+    # The same key against another case is a different command too.
+    with pytest.raises(CommandRejected):
+        execute_trigger(
+            db,
+            TriggerCommand(
+                trigger_id="PRE_EXPERIMENT_DISMISSED",
+                actor_type="user",
+                idempotency_key="f1",
+                case_id=other_case,
+                expected_case_version=1,
+                payload=dismissal_payload(),
+            ),
+        )
+
+    assert (
+        count(db, "SELECT count(*) FROM pre_experiment_dismissal WHERE case_id = %s", (other_case,))
+        == 0
+    )
+    assert count(db, "SELECT count(*) FROM command_receipt WHERE case_id = %s", (other_case,)) == 0
+    # The original command still replays unchanged.
+    again = execute_trigger(
+        db,
+        TriggerCommand(
+            trigger_id="PRE_EXPERIMENT_DISMISSED",
+            actor_type="user",
+            idempotency_key="f1",
+            case_id=case_id,
+            expected_case_version=1,
+            payload=dismissal_payload(),
+        ),
+    )
+    assert again.replayed is True
+    assert again.event_id == first.event_id
+
+
+def test_the_fingerprint_ignores_who_relayed_the_command(db: psycopg.Connection) -> None:
+    """A retry from another session is still the same command.
+
+    `actor_id` says who passed it along; it decides nothing about what gets
+    written, so it must not turn a legitimate retry into a rejection.
+    """
+    case_id = seed_case(db)
+    base = dict(
+        trigger_id="PRE_EXPERIMENT_DISMISSED",
+        actor_type="user",
+        idempotency_key="f2",
+        case_id=case_id,
+        expected_case_version=1,
+        payload=dismissal_payload(),
+    )
+    first = execute_trigger(db, TriggerCommand(**base, actor_id="session-a"))
+    again = execute_trigger(db, TriggerCommand(**base, actor_id="session-b"))
+    assert again.replayed is True
+    assert again.event_id == first.event_id

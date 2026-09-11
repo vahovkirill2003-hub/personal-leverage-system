@@ -133,3 +133,47 @@ def test_the_public_entry_point_takes_no_target_and_no_guards() -> None:
     for forbidden in ("to_state", "target", "rule_id", "guards"):
         assert forbidden not in parameters
         assert forbidden not in fields
+
+
+#: Client libraries that reach other hosts. `psycopg` is absent on purpose: the
+#: database is the one thing this system talks to, over the network, by design.
+OUTBOUND_CLIENTS = (
+    "aiogram",
+    "httpx",
+    "requests",
+    "aiohttp",
+    "urllib.request",
+    "urllib3",
+    "http.client",
+    "socket",
+    "smtplib",
+    "ftplib",
+)
+
+
+def test_no_module_in_src_imports_an_outbound_client() -> None:
+    """The pilot's isolation is a property of the code, and here it is checked.
+
+    Saying "no outbound call was found" is weaker than it sounds: `aiogram` is a
+    dependency of this project and ships in the image, so the capability is
+    present and only the code keeps it unused. This test is what keeps it
+    unused — an import of a client library fails here rather than being noticed
+    later, in a deployment that was described as unable to reach anything.
+
+    It is not a sandbox. Egress restrictions, where they exist, belong to the
+    host; this asserts only that our own code does not reach out.
+    """
+    offenders: list[str] = []
+    for path in sorted(SRC.rglob("*.py")):
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            names: list[str] = []
+            if isinstance(node, ast.Import):
+                names = [alias.name for alias in node.names]
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                names = [node.module]
+            for name in names:
+                for client in OUTBOUND_CLIENTS:
+                    if name == client or name.startswith(f"{client}."):
+                        offenders.append(f"{_relative(path)} imports {name}")
+    assert offenders == [], "these modules can reach another host: " + "; ".join(offenders)

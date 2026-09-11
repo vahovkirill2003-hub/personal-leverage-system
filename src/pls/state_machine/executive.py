@@ -29,9 +29,11 @@ guardrail checks that no module reaches past them (§7.1).
 
 from __future__ import annotations
 
+import hashlib
 import json
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from dataclasses import replace as dataclasses_replace
 from datetime import datetime
 from uuid import UUID
 
@@ -153,6 +155,29 @@ class TriggerCommand:
             )
 
 
+def command_fingerprint(command: TriggerCommand) -> str:
+    """A digest of everything that makes this command *this* command.
+
+    An idempotency key promises "you have seen this before". It is a promise
+    about the command, not about the caller's counter: the same key sent with a
+    different payload is a different command wearing a used label, and returning
+    the first one's outcome for it would answer a question nobody asked.
+
+    Only the fields that decide what gets written are included. `actor_id` is
+    not: who relayed the command does not change what it does, and a retry from
+    another session must still be recognised as the same command.
+    """
+    material = {
+        "trigger_id": command.trigger_id,
+        "case_id": None if command.case_id is None else str(command.case_id),
+        "expected_case_version": command.expected_case_version,
+        "actor_type": command.actor_type,
+        "payload": {name: str(value) for name, value in sorted(command.payload.items())},
+    }
+    canonical = json.dumps(material, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
 @dataclass(frozen=True)
 class ExecutionResult:
     """What a committed execution produced, and what a replay returns verbatim."""
@@ -167,6 +192,7 @@ class ExecutionResult:
     case_version_before: int
     case_version_after: int
     replayed: bool = False
+    fingerprint: str = ""
 
     def as_receipt(self) -> str:
         """Serialize the outcome for `command_receipt.outcome_ref` (`14` §4).
@@ -177,6 +203,7 @@ class ExecutionResult:
         """
         return json.dumps(
             {
+                "fingerprint": self.fingerprint,
                 "rule_id": self.rule_id,
                 "outcome_kind": self.outcome_kind.value,
                 "case_id": str(self.case_id),
@@ -197,6 +224,7 @@ class ExecutionResult:
         record = json.loads(stored)
         transition = record["transition_id"]
         return cls(
+            fingerprint=record.get("fingerprint", ""),
             rule_id=record["rule_id"],
             outcome_kind=OutcomeKind(record["outcome_kind"]),
             case_id=UUID(record["case_id"]),
@@ -1134,12 +1162,30 @@ CLOSED_RULES = _close_remaining_rules()
 # --- idempotency (§3.7, `14` §4) -------------------------------------------
 
 
-def _stored_outcome(cursor: psycopg.Cursor, command: TriggerCommand) -> str | None:
-    return _scalar(  # type: ignore[return-value]
+def _replay(cursor: psycopg.Cursor, command: TriggerCommand) -> ExecutionResult | None:
+    """The stored outcome of this exact command, or a refusal, or nothing.
+
+    Three answers, and the middle one is the point: a key that was used for a
+    different command is not a repeat. It is refused here, before anything is
+    read or written, so a mislabelled command can neither execute nor collect
+    someone else's result.
+    """
+    stored = _scalar(
         cursor,
         "SELECT outcome_ref FROM command_receipt WHERE command_type = %s AND idempotency_key = %s",
         (command.trigger_id, command.idempotency_key),
     )
+    if stored is None:
+        return None
+
+    result = ExecutionResult.from_receipt(str(stored))
+    expected = command_fingerprint(command)
+    if result.fingerprint and result.fingerprint != expected:
+        raise CommandRejected(
+            f"idempotency key {command.idempotency_key!r} was used for a different command"
+            f" (stored {result.fingerprint[:12]}…, this one {expected[:12]}…)"
+        )
+    return result
 
 
 def _record_receipt(
@@ -1172,6 +1218,11 @@ def _record_receipt(
 
 def _bundle_ids() -> dict[str, UUID]:
     return {name: uuid7() for name in ("case", "event", "transition", "evidence")}
+
+
+def replace_fingerprint(result: ExecutionResult, command: TriggerCommand) -> ExecutionResult:
+    """Stamp the command's fingerprint onto the outcome the receipt will carry."""
+    return dataclasses_replace(result, fingerprint=command_fingerprint(command))
 
 
 def _expected_result(
@@ -1263,10 +1314,10 @@ def execute_trigger(
         # this transaction fails, so its outcome is readable now.
         with connection.transaction():
             with connection.cursor() as cursor:
-                stored = _stored_outcome(cursor, command)
-        if stored is None:  # pragma: no cover - the row is committed by then
+                replayed = _replay(cursor, command)
+        if replayed is None:  # pragma: no cover - the row is committed by then
             raise
-        return ExecutionResult.from_receipt(stored)
+        return replayed
 
 
 def _execute(
@@ -1275,9 +1326,9 @@ def _execute(
     ids = _bundle_ids()
 
     if command.case_id is None:
-        stored = _stored_outcome(cursor, command)
-        if stored is not None:
-            return ExecutionResult.from_receipt(stored)
+        replayed = _replay(cursor, command)
+        if replayed is not None:
+            return replayed
         return _run(cursor, command, None, ResolutionContext(), ids)
 
     facts = load_case_facts(cursor, command.case_id)
@@ -1285,9 +1336,9 @@ def _execute(
     # Read the receipt **inside** the lock: a duplicate that queued behind the
     # first one must see its result, not a version conflict against the version
     # the first one has just advanced.
-    stored = _stored_outcome(cursor, command)
-    if stored is not None:
-        return ExecutionResult.from_receipt(stored)
+    replayed = _replay(cursor, command)
+    if replayed is not None:
+        return replayed
 
     if facts.case_version != command.expected_case_version:
         raise VersionConflict(command.expected_case_version or 0, facts)
@@ -1372,12 +1423,17 @@ def _run(
     # effects or none. The receipt goes first so that a concurrent duplicate
     # blocks on the command key instead of racing ahead into the effects and
     # failing on whatever unique constraint it meets there.
-    expected = _expected_result(rule, resolution, facts, ids)
+    expected = replace_fingerprint(_expected_result(rule, resolution, facts, ids), command)
     if contract.prologue is not None:
         contract.prologue(cursor, command, moment, ids)
     _record_receipt(cursor, command, expected)
 
-    result = contract.writer(cursor, command, facts, resolution, outcomes, moment, ids)
+    # The writers build their result from the rule and the ids; the fingerprint
+    # belongs to the command, so it is stamped here and the two are compared
+    # whole — including it, so a receipt can never describe another command.
+    result = replace_fingerprint(
+        contract.writer(cursor, command, facts, resolution, outcomes, moment, ids), command
+    )
     if result != expected:
         # The receipt has already promised `expected`. A writer that produced
         # something else would leave a receipt describing effects that do not
