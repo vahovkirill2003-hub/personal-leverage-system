@@ -1166,9 +1166,15 @@ def _replay(cursor: psycopg.Cursor, command: TriggerCommand) -> ExecutionResult 
     """The stored outcome of this exact command, or a refusal, or nothing.
 
     Three answers, and the middle one is the point: a key that was used for a
-    different command is not a repeat. It is refused here, before anything is
-    read or written, so a mislabelled command can neither execute nor collect
-    someone else's result.
+    different command is not a repeat, and is refused rather than answered with
+    somebody else's result.
+
+    The refusal costs exactly one read — the receipt itself, which is what the
+    fingerprint is compared against. Nothing of the case is read: no lock is
+    taken for a creation, no authoritative context is loaded, no rule is
+    resolved, and nothing at all is written. Saying "before anything is read"
+    would be wrong, and the distinction matters: this reads the record of
+    commands, never the state of a case.
     """
     stored = _scalar(
         cursor,
