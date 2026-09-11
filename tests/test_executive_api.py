@@ -13,7 +13,10 @@ Every fixture value is synthetic (`22` §0.3); no real personal data appears.
 from __future__ import annotations
 
 import os
+import threading
+from dataclasses import replace
 from pathlib import Path
+from unittest.mock import patch
 from uuid import UUID
 
 import psycopg
@@ -31,7 +34,9 @@ from pls.state_machine import (
 from pls.state_machine.executive import (
     CaseDismissed,
     CommandRejected,
+    ExecutionResult,
     PreconditionFailed,
+    ProtocolMismatch,
     RuleNotExecutable,
     TriggerCommand,
     execute_trigger,
@@ -1212,3 +1217,180 @@ def test_both_undecided_overlaps_refuse_and_write_nothing(db: psycopg.Connection
             == transitions_before
         )
         assert count(db, "SELECT count(*) FROM command_receipt WHERE case_id = %s", (case_id,)) == 0
+
+
+# --- receipt and effects are one thing ------------------------------------
+
+
+def test_a_failure_after_the_receipt_leaves_neither_receipt_nor_effects(
+    db: psycopg.Connection,
+) -> None:
+    """A receipt without its effects is the one outcome that must be impossible.
+
+    It would make a repeat of the command return a result nothing in the ledger
+    supports. The receipt is written before the effects precisely so a duplicate
+    queues behind it, which only works because both live or die together — so
+    the failure is injected between them, where the danger actually is.
+    """
+    from pls.state_machine import executive
+
+    case_id = seed_case(db)
+    command = TriggerCommand(
+        trigger_id="PRE_EXPERIMENT_DISMISSED",
+        actor_type="user",
+        idempotency_key="a1",
+        case_id=case_id,
+        expected_case_version=1,
+        payload=dismissal_payload(),
+    )
+
+    def explode(*args: object, **kwargs: object) -> ExecutionResult:
+        raise RuntimeError("synthetic failure between the receipt and the effects")
+
+    contract = executive.RULE_CONTRACTS["R03"]
+    with patch.object(executive, "RULE_CONTRACTS", dict(executive.RULE_CONTRACTS)):
+        executive.RULE_CONTRACTS["R03"] = replace(contract, writer=explode)
+        with pytest.raises(RuntimeError):
+            execute_trigger(db, command)
+
+    assert count(db, "SELECT count(*) FROM command_receipt WHERE case_id = %s", (case_id,)) == 0
+    assert (
+        count(db, "SELECT count(*) FROM pre_experiment_dismissal WHERE case_id = %s", (case_id,))
+        == 0
+    )
+    assert count(db, "SELECT count(*) FROM event WHERE case_id = %s", (case_id,)) == 1
+
+    # And the command still runs afterwards: nothing was consumed by the failure.
+    assert execute_trigger(db, command).rule_id == "R03"
+
+
+def test_a_failure_inside_the_effects_leaves_no_receipt(db: psycopg.Connection) -> None:
+    """The same property from the other side: partial effects roll the receipt back."""
+    from pls.state_machine import executive
+
+    case_id = seed_case(db)
+    original = executive.RULE_CONTRACTS["R03"].writer
+
+    def half_write(cursor, command, facts, resolution, outcomes, moment, ids):  # type: ignore[no-untyped-def]
+        original(cursor, command, facts, resolution, outcomes, moment, ids)
+        raise RuntimeError("synthetic failure after part of the effects")
+
+    contract = executive.RULE_CONTRACTS["R03"]
+    with patch.object(executive, "RULE_CONTRACTS", dict(executive.RULE_CONTRACTS)):
+        executive.RULE_CONTRACTS["R03"] = replace(contract, writer=half_write)
+        with pytest.raises(RuntimeError):
+            execute_trigger(
+                db,
+                TriggerCommand(
+                    trigger_id="PRE_EXPERIMENT_DISMISSED",
+                    actor_type="user",
+                    idempotency_key="a2",
+                    case_id=case_id,
+                    expected_case_version=1,
+                    payload=dismissal_payload(),
+                ),
+            )
+
+    assert count(db, "SELECT count(*) FROM command_receipt WHERE case_id = %s", (case_id,)) == 0
+    assert (
+        count(db, "SELECT count(*) FROM pre_experiment_dismissal WHERE case_id = %s", (case_id,))
+        == 0
+    )
+
+
+def test_a_writer_that_diverges_from_its_receipt_is_refused(db: psycopg.Connection) -> None:
+    """The receipt promises an outcome; the effects must be that outcome."""
+    from pls.state_machine import executive
+
+    case_id = seed_case(db)
+    original = executive.RULE_CONTRACTS["R03"].writer
+
+    def drifting(cursor, command, facts, resolution, outcomes, moment, ids):  # type: ignore[no-untyped-def]
+        result = original(cursor, command, facts, resolution, outcomes, moment, ids)
+        return replace(result, case_version_after=result.case_version_after + 1)
+
+    contract = executive.RULE_CONTRACTS["R03"]
+    with patch.object(executive, "RULE_CONTRACTS", dict(executive.RULE_CONTRACTS)):
+        executive.RULE_CONTRACTS["R03"] = replace(contract, writer=drifting)
+        with pytest.raises(ProtocolMismatch):
+            execute_trigger(
+                db,
+                TriggerCommand(
+                    trigger_id="PRE_EXPERIMENT_DISMISSED",
+                    actor_type="user",
+                    idempotency_key="a3",
+                    case_id=case_id,
+                    expected_case_version=1,
+                    payload=dismissal_payload(),
+                ),
+            )
+    assert count(db, "SELECT count(*) FROM command_receipt WHERE case_id = %s", (case_id,)) == 0
+
+
+def test_two_connections_running_the_same_command_at_once(migrated_database: str) -> None:
+    """A real overlap, not two calls in a row.
+
+    Both threads enter `execute_trigger` together. Whichever loses queues on the
+    command key — not on the slot and not on the case version — and comes back
+    with the winner's outcome. The case is created once.
+    """
+    release_slot(psycopg.connect(migrated_database))
+    command = TriggerCommand(
+        trigger_id="CASE_SUBMITTED",
+        actor_type="user",
+        idempotency_key="c1",
+        payload={
+            "message_ref": "synthetic://message/c1",
+            "materials_ref": "synthetic://materials/c1",
+            "baseline_ref": "synthetic://baseline/c1",
+            "timezone": "UTC",
+        },
+    )
+
+    start = threading.Barrier(2)
+    results: list[ExecutionResult] = []
+    failures: list[BaseException] = []
+
+    def run() -> None:
+        connection = psycopg.connect(migrated_database)
+        try:
+            start.wait(timeout=5)
+            results.append(execute_trigger(connection, command))
+        except BaseException as error:  # noqa: BLE001 - reported, not swallowed
+            failures.append(error)
+        finally:
+            connection.close()
+
+    threads = [threading.Thread(target=run) for _ in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=30)
+
+    assert failures == []
+    assert len(results) == 2
+    assert results[0].case_id == results[1].case_id
+    assert results[0].event_id == results[1].event_id
+    assert sum(1 for result in results if result.replayed) == 1
+
+    audit = psycopg.connect(migrated_database)
+    try:
+        assert (
+            count(audit, "SELECT count(*) FROM case_record WHERE id = %s", (results[0].case_id,))
+            == 1
+        )
+        assert (
+            count(audit, "SELECT count(*) FROM event WHERE case_id = %s", (results[0].case_id,))
+            == 1
+        )
+        assert (
+            count(
+                audit,
+                "SELECT count(*) FROM command_receipt"
+                " WHERE command_type = %s AND idempotency_key = %s",
+                ("CASE_SUBMITTED", "c1"),
+            )
+            == 1
+        )
+    finally:
+        audit.close()

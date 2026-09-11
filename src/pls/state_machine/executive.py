@@ -739,12 +739,19 @@ class RuleContract:
     the preconditions carry the conditions `03` states in prose, and the writer
     produces every mandatory record of the row. A contract that could satisfy
     only part of its rule does not exist: the rule is closed instead.
+
+    `prologue` exists for one reason: `command_receipt.case_id` is a foreign key,
+    so a command that creates its own case cannot be receipted before that row
+    exists. The prologue writes exactly that row and nothing else, keeping the
+    receipt as early as the schema allows — before every effect that another
+    command could collide with.
     """
 
     schema: CommandSchema
     preconditions: tuple[tuple[str, Precondition], ...]
     writer: Callable[..., ExecutionResult]
     subject: str = ""
+    prologue: Callable[..., None] | None = None
 
 
 #: Rules that have no contract, with what is missing and who owns it. Built for
@@ -927,6 +934,29 @@ def _write_late_evidence(
     )
 
 
+def _create_case_row(
+    cursor: psycopg.Cursor,
+    command: TriggerCommand,
+    moment: datetime,
+    ids: dict[str, UUID],
+) -> None:
+    """The `case_record` row alone, so the receipt has something to point at.
+
+    Nothing else is written here. The slot, the event and the genesis transition
+    stay in the writer, behind the receipt, so a concurrent duplicate meets the
+    command key first rather than the slot's primary key.
+    """
+    payload = command.payload
+    cursor.execute(
+        """
+        INSERT INTO case_record
+          (id, created_at, current_state, current_status, case_version, depth_level, timezone)
+        VALUES (%s, %s, 'INTAKE', NULL, 1, %s, %s)
+        """,
+        (ids["case"], moment, payload.get("depth_level", "std"), payload["timezone"]),
+    )
+
+
 def _write_creation(
     cursor: psycopg.Cursor,
     command: TriggerCommand,
@@ -944,14 +974,6 @@ def _write_creation(
     """
     payload = command.payload
     case_id = ids["case"]
-    cursor.execute(
-        """
-        INSERT INTO case_record
-          (id, created_at, current_state, current_status, case_version, depth_level, timezone)
-        VALUES (%s, %s, 'INTAKE', NULL, 1, %s, %s)
-        """,
-        (case_id, moment, payload.get("depth_level", "std"), payload["timezone"]),
-    )
     cursor.execute(
         "INSERT INTO active_experiment_slot (user_scope, case_id) VALUES ('single-user', %s)",
         (case_id,),
@@ -1091,6 +1113,7 @@ RULE_CONTRACTS: dict[str, RuleContract] = {
         preconditions=(("slot_is_free", _slot_is_free_for_a_new_case),),
         writer=_write_creation,
         subject="создание кейса",
+        prologue=_create_case_row,
     ),
     "R03": _DISMISSAL_CONTRACT,
     "R05": _DISMISSAL_CONTRACT,
@@ -1149,6 +1172,66 @@ def _record_receipt(
 
 def _bundle_ids() -> dict[str, UUID]:
     return {name: uuid7() for name in ("case", "event", "transition", "evidence")}
+
+
+def _expected_result(
+    rule: Rule,
+    resolution: Resolution,
+    facts: CaseFacts | None,
+    ids: dict[str, UUID],
+) -> ExecutionResult:
+    """The outcome the effects are about to produce, computed before writing it.
+
+    This is what makes a receipt-first order possible at all: every identifier
+    of the bundle is drawn up front, and the shape of the outcome follows from
+    the rule's kind, so the receipt can carry the true result rather than a
+    promise to fill it in later. The writer's own result is compared against
+    this afterwards, so the two can never drift apart silently.
+    """
+    if facts is None:  # creation (§3.7): the case row does not exist yet
+        return ExecutionResult(
+            rule_id=rule.id,
+            outcome_kind=rule.outcome_kind,
+            case_id=ids["case"],
+            event_id=ids["event"],
+            transition_id=ids["transition"],
+            from_state=None,
+            to_state="INTAKE",
+            case_version_before=0,
+            case_version_after=1,
+        )
+
+    if rule.outcome_kind in (OutcomeKind.STATE_TRANSITION, OutcomeKind.SELF_TRANSITION):
+        to_state = (
+            resolution.target
+            if rule.outcome_kind is OutcomeKind.STATE_TRANSITION
+            else facts.current_state
+        )
+        assert to_state is not None
+        return ExecutionResult(
+            rule_id=rule.id,
+            outcome_kind=rule.outcome_kind,
+            case_id=facts.case_id,
+            event_id=ids["event"],
+            transition_id=ids["transition"],
+            from_state=facts.current_state,
+            to_state=to_state,
+            case_version_before=facts.case_version,
+            case_version_after=facts.case_version + 1,
+        )
+
+    # The kinds that write no transition and do not advance the projection.
+    return ExecutionResult(
+        rule_id=rule.id,
+        outcome_kind=rule.outcome_kind,
+        case_id=facts.case_id,
+        event_id=ids["event"],
+        transition_id=None,
+        from_state=facts.current_state,
+        to_state=None,
+        case_version_before=facts.case_version,
+        case_version_after=facts.case_version,
+    )
 
 
 def execute_trigger(
@@ -1280,14 +1363,28 @@ def _run(
         )
         outcomes = evaluate_guards(cursor, rule, seed, context, command.payload)
         _verify_preconditions(cursor, contract, seed, context, command.payload, rule)
-        result = contract.writer(cursor, command, None, resolution, outcomes, moment, ids)
     else:
         moment = _now(cursor)
         outcomes = evaluate_guards(cursor, rule, facts, context, command.payload)
         _verify_preconditions(cursor, contract, facts, context, command.payload, rule)
-        result = contract.writer(cursor, command, facts, resolution, outcomes, moment, ids)
 
-    _record_receipt(cursor, command, result)
+    # Everything is verified; from here the command will either write all of its
+    # effects or none. The receipt goes first so that a concurrent duplicate
+    # blocks on the command key instead of racing ahead into the effects and
+    # failing on whatever unique constraint it meets there.
+    expected = _expected_result(rule, resolution, facts, ids)
+    if contract.prologue is not None:
+        contract.prologue(cursor, command, moment, ids)
+    _record_receipt(cursor, command, expected)
+
+    result = contract.writer(cursor, command, facts, resolution, outcomes, moment, ids)
+    if result != expected:
+        # The receipt has already promised `expected`. A writer that produced
+        # something else would leave a receipt describing effects that do not
+        # exist, which is exactly what a replay must never return.
+        raise ProtocolMismatch(
+            f"{rule.id}: the effects differ from the receipted outcome ({result} != {expected})"
+        )
     return result
 
 
