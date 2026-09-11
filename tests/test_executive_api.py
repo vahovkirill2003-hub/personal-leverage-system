@@ -1526,10 +1526,19 @@ def test_the_same_key_with_a_different_payload_is_refused(db: psycopg.Connection
 
 
 def test_the_fingerprint_ignores_who_relayed_the_command(db: psycopg.Connection) -> None:
-    """A retry from another session is still the same command.
+    """A retry carrying another `actor_id` is still the same command.
 
-    `actor_id` says who passed it along; it decides nothing about what gets
-    written, so it must not turn a legitimate retry into a rejection.
+    Not a judgement call: `17 v0.4` §1.1 lists what a command carries — typed
+    payload, **`actor` (user/system/timer/admin)**, `idempotency_key`,
+    `expected_case_version`. The actor is a *kind*, and the fingerprint includes
+    it. `actor_id` is not part of the command contract at all; it appears in
+    `14 v0.4` §3.3 as a column of `event`, recording who was seen, not as an
+    input that decides what the command does. Including it would refuse a
+    legitimate retry from another session for a difference the contract does not
+    recognise.
+
+    A different `actor_type`, by contrast, *is* a different command and is
+    refused — the case below the retry.
     """
     case_id = seed_case(db)
     base = dict(
@@ -1544,3 +1553,52 @@ def test_the_fingerprint_ignores_who_relayed_the_command(db: psycopg.Connection)
     again = execute_trigger(db, TriggerCommand(**base, actor_id="session-b"))
     assert again.replayed is True
     assert again.event_id == first.event_id
+
+    # The kind of actor is part of the contract, so changing it is a different
+    # command wearing a used key.
+    with pytest.raises(CommandRejected) as raised:
+        execute_trigger(
+            db,
+            TriggerCommand(**{**base, "actor_type": "admin"}, actor_id="session-a"),
+        )
+    assert "different command" in str(raised.value)
+
+
+def test_the_single_user_scope_is_enforced_by_the_database(db: psycopg.Connection) -> None:
+    """Who may repeat a command is bounded by the pilot being single-user.
+
+    `14 v0.4` §4 keys a repeat on `(command_type, idempotency_key)` and says
+    nothing about the caller, so the executive checks nothing further. What
+    bounds the caller is not application code at all: the slot admits one scope
+    and one only, and an external action admits one executor. Both are `CHECK`
+    constraints, so this is a property of the database rather than of whoever
+    calls it — which is why the absence of a caller check above is a fit with
+    `14` §4 and not a hole in it.
+    """
+    with db.cursor() as cursor:
+        cursor.execute(
+            """
+            SELECT count(*) FROM pg_constraint
+            WHERE conrelid = 'active_experiment_slot'::regclass
+              AND contype = 'c' AND pg_get_constraintdef(oid) LIKE '%single-user%'
+            """
+        )
+        assert cursor.fetchone()[0] == 1
+
+        cursor.execute(
+            """
+            SELECT count(*) FROM pg_constraint
+            WHERE conrelid = 'external_action'::regclass
+              AND contype = 'c' AND pg_get_constraintdef(oid) LIKE '%executed_by%'
+            """
+        )
+        assert cursor.fetchone()[0] == 1
+
+    # And the constraint bites, rather than merely existing.
+    with pytest.raises(psycopg.errors.CheckViolation):
+        with db.transaction():
+            with db.cursor() as cursor:
+                cursor.execute(
+                    "INSERT INTO active_experiment_slot (user_scope, case_id) VALUES (%s, %s)",
+                    ("another-user", uuid7()),
+                )
