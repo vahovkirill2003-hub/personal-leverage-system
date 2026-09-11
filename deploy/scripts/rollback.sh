@@ -16,13 +16,22 @@ compose() { docker compose -f compose.deploy.yaml --env-file .env "$@"; }
 
 applied="$(compose exec -T postgres psql -tA --username "${PLS_DB_USER}" --dbname "${PLS_DB_NAME}" \
   -c 'SELECT version_num FROM alembic_version' | tr -d '[:space:]')"
-expected="$(docker run --rm --entrypoint python "${PREVIOUS}" -c \
-  'import os; print(os.environ.get("PLS_EXPECTED_MIGRATION_HEAD", ""))' || true)"
+# The head the previous image expects is the head of the migrations *inside* it.
+# Reading PLS_EXPECTED_MIGRATION_HEAD from the image would always come back
+# empty: that variable lives in .env, not in the build, so the check below would
+# pass for every image and protect nothing.
+expected="$(docker run --rm --entrypoint alembic "${PREVIOUS}" heads 2>/dev/null \
+  | awk '{print $1}' | head -1)"
 
 echo "database head:        ${applied}"
-echo "previous image head:  ${expected:-<not baked into the image>}"
+echo "previous image head:  ${expected:-<could not be read from the image>}"
 
-if [ -n "${expected}" ] && [ "${expected}" != "${applied}" ]; then
+if [ -z "${expected}" ]; then
+  echo "refusing: could not read the migration head from ${PREVIOUS}" >&2
+  exit 1
+fi
+
+if [ "${expected}" != "${applied}" ]; then
   cat >&2 <<MSG
 refusing: the previous image expects ${expected}, the database is on ${applied}.
 Migrations are forward-only (\`21\` §1). Either restore the database from the
