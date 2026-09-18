@@ -311,8 +311,23 @@ def test_a_database_carrying_the_old_fixed_name_is_left_alone(
     check is made against a database standing exactly where the old code aimed.
     """
     bystander = "pls_fixture_lifecycle_probe"
-    with psycopg.connect(_with_database("postgres"), autocommit=True) as admin:
-        admin.execute(sql.SQL("CREATE DATABASE {name}").format(name=sql.Identifier(bystander)))
+    try:
+        with psycopg.connect(_with_database("postgres"), autocommit=True) as admin:
+            admin.execute(sql.SQL("CREATE DATABASE {name}").format(name=sql.Identifier(bystander)))
+    except psycopg.errors.DuplicateDatabase:
+        # Somebody already keeps a database under this name — which is exactly
+        # the situation the test is about. It is not this test's to open, to
+        # write a sentinel into, or to drop afterwards, so there is nothing to
+        # do but say so: creating the bystander is the only way to own it.
+        pytest.skip(
+            f"a database named {bystander!r} already exists;"
+            " this test only inspects one it created itself"
+        )
+    except psycopg.errors.InsufficientPrivilege:
+        pytest.skip(f"the test role may not CREATE DATABASE, so {bystander!r} cannot be set up")
+
+    # Past this point the database exists because this test created it, which is
+    # what makes writing the sentinel and dropping it afterwards permissible.
     try:
         with psycopg.connect(_with_database(bystander)) as connection:
             with connection.cursor() as cursor:
@@ -333,9 +348,7 @@ def test_a_database_carrying_the_old_fixed_name_is_left_alone(
     finally:
         with psycopg.connect(_with_database("postgres"), autocommit=True) as admin:
             admin.execute(
-                sql.SQL("DROP DATABASE IF EXISTS {name} WITH (FORCE)").format(
-                    name=sql.Identifier(bystander)
-                )
+                sql.SQL("DROP DATABASE {name} WITH (FORCE)").format(name=sql.Identifier(bystander))
             )
 
 
