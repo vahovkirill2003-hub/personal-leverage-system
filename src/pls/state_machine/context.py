@@ -87,6 +87,13 @@ class Qualifier:
     name: str
     phrase: str
     predicate: Callable[[ResolutionContext], bool]
+    #: Context fields the predicate reads. Declared, not inferred, and only
+    #: where it matters: a field no canonical source can answer yet has a
+    #: default in `ResolutionContext`, and a predicate reading that default
+    #: would decide the qualification silently — "no recorded return state"
+    #: would read as "not a return before Planning". The executive uses this to
+    #: refuse by name instead (`UNAVAILABLE_CONTEXT`).
+    reads: tuple[str, ...] = ()
 
     def __call__(self, context: ResolutionContext) -> bool:
         return self.predicate(context)
@@ -155,17 +162,21 @@ DEFERRED_DECISION = Qualifier(
 OPERATIONAL_WAIT = Qualifier(
     "OPERATIONAL_WAIT", "в операционном ожидании", lambda c: not c.deferred_decision_pending
 )
-COUNTED = Qualifier("COUNTED", "`G18_COUNTED`", lambda c: c.counted)
-NOT_COUNTED = Qualifier("NOT_COUNTED", "`G18_COUNTED` не выполнен", lambda c: not c.counted)
+COUNTED = Qualifier("COUNTED", "`G18_COUNTED`", lambda c: c.counted, reads=("counted",))
+NOT_COUNTED = Qualifier(
+    "NOT_COUNTED", "`G18_COUNTED` не выполнен", lambda c: not c.counted, reads=("counted",)
+)
 RETURN_BEFORE_PLANNING = Qualifier(
     "RETURN_BEFORE_PLANNING",
     "возврат в `INTAKE`, `CLARIFICATION` или `FACT_UNKNOWN_MAPPING` до Planning",
     lambda c: not c.planning_entered and c.return_state in PRE_PLANNING_STATES,
+    reads=("return_state",),
 )
 MODE_REVALIDATED = Qualifier(
     "MODE_REVALIDATED",
     "режим `REVALIDATED`",
     lambda c: c.user_acceptance_mode == "REVALIDATED",
+    reads=("user_acceptance_mode",),
 )
 EXPENSE_INVOLVED = Qualifier("EXPENSE_INVOLVED", "при расходе", lambda c: c.expense_involved)
 EXPENSE_NOT_AUTHORIZED = Qualifier(
