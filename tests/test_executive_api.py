@@ -22,8 +22,6 @@ from uuid import UUID
 
 import psycopg
 import pytest
-from alembic import command as alembic_command
-from alembic.config import Config
 
 from pls.ids import uuid7
 from pls.state_machine import (
@@ -56,20 +54,6 @@ pytestmark = pytest.mark.skipif(
     not TEST_DATABASE_URL,
     reason="PLS_TEST_DATABASE_URL is required for the executive API tests",
 )
-
-
-@pytest.fixture(scope="module")
-def migrated_database() -> str:
-    previous = os.environ.get("DATABASE_URL")
-    os.environ["DATABASE_URL"] = TEST_DATABASE_URL
-    try:
-        alembic_command.upgrade(Config(ROOT / "alembic.ini"), "head")
-        yield TEST_DATABASE_URL
-    finally:
-        if previous is None:
-            os.environ.pop("DATABASE_URL", None)
-        else:
-            os.environ["DATABASE_URL"] = previous
 
 
 @pytest.fixture()
