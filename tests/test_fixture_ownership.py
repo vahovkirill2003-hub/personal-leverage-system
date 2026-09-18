@@ -22,11 +22,14 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
+from collections.abc import Callable
 from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
+from uuid import uuid4
 
 import psycopg
 import pytest
+from psycopg import sql
 
 ROOT = Path(__file__).resolve().parents[1]
 CONFTEST = ROOT / "tests" / "conftest.py"
@@ -37,9 +40,10 @@ pytestmark = pytest.mark.skipif(
     reason="PLS_TEST_DATABASE_URL is required for the fixture ownership tests",
 )
 
-#: The probe run gets a database of its own, so nothing it truncates can be a
-#: row belonging to the suite that started it.
-PROBE_DATABASE = "pls_fixture_lifecycle_probe"
+#: Prefix of the databases created for probe runs. Only a naming convention:
+#: nothing is ever dropped by matching it, because a name is not evidence of who
+#: created a database.
+PROBE_PREFIX = "pls_probe_"
 
 PROBE_TEST = """
 import psycopg
@@ -70,19 +74,50 @@ def _with_database(name: str) -> str:
 
 
 @pytest.fixture()
-def probe_database() -> str:
-    """A database created and dropped for one probe run, shared with nothing."""
-    try:
+def new_probe_database() -> Callable[[], str]:
+    """Hands out a fresh database per call, and drops exactly those afterwards.
+
+    A unique name per probe environment, which is a different thing from the
+    random ids this branch refused elsewhere: there the identifiers named test
+    *data* and uniqueness would have hidden that nobody owned it, while here the
+    name separates whole environments, and two probe runs that shared one
+    database would genuinely be one environment.
+
+    Nothing is dropped before creating. A `DROP DATABASE IF EXISTS` on a chosen
+    name destroys whatever is sitting there, and this fixture has no way of
+    knowing what that is. It creates, records what it created, and drops only
+    that — never a database it merely found, and never a name matched by prefix.
+    """
+    created: list[str] = []
+
+    def make() -> str:
+        name = f"{PROBE_PREFIX}{uuid4().hex}"
+        try:
+            with psycopg.connect(_with_database("postgres"), autocommit=True) as admin:
+                admin.execute(sql.SQL("CREATE DATABASE {name}").format(name=sql.Identifier(name)))
+        except psycopg.errors.InsufficientPrivilege as error:
+            # The one condition that is about the environment rather than the
+            # code under test. Everything else — a duplicate name, a server that
+            # is gone, a bad DSN — is a real failure and must be reported as one.
+            pytest.skip(f"the test role may not CREATE DATABASE, so the probe cannot run: {error}")
+        created.append(name)
+        return _with_database(name)
+
+    yield make
+
+    for name in created:
         with psycopg.connect(_with_database("postgres"), autocommit=True) as admin:
-            admin.execute(f'DROP DATABASE IF EXISTS "{PROBE_DATABASE}" WITH (FORCE)')
-            admin.execute(f'CREATE DATABASE "{PROBE_DATABASE}"')
-    except psycopg.Error as error:
-        pytest.skip(f"cannot create a database for the probe run: {error}")
-    try:
-        yield _with_database(PROBE_DATABASE)
-    finally:
-        with psycopg.connect(_with_database("postgres"), autocommit=True) as admin:
-            admin.execute(f'DROP DATABASE IF EXISTS "{PROBE_DATABASE}" WITH (FORCE)')
+            admin.execute(
+                sql.SQL("DROP DATABASE IF EXISTS {name} WITH (FORCE)").format(
+                    name=sql.Identifier(name)
+                )
+            )
+
+
+@pytest.fixture()
+def probe_database(new_probe_database: Callable[[], str]) -> str:
+    """One probe database, for the tests that need exactly one."""
+    return new_probe_database()
 
 
 def _run_probe(
@@ -110,6 +145,7 @@ def _run_probe(
         assert disabled != source, "the finaliser call moved; the negative case is not disabling it"
         source = disabled
 
+    tmp_path.mkdir(parents=True, exist_ok=True)
     (tmp_path / "conftest.py").write_text(source)
     (tmp_path / "test_probe.py").write_text(PROBE_TEST.format(fail=fail))
 
@@ -238,3 +274,95 @@ def test_a_second_concurrent_run_is_refused_before_migrating(
                 "SELECT count(*) FROM pg_tables WHERE schemaname = 'public'"
             ).fetchone()[0]
         assert migrated == 0, "the refused run created tables before it refused"
+
+
+# --- the probe fixture touches only what it created ------------------------
+
+
+def test_two_probe_environments_get_databases_of_their_own(
+    tmp_path: Path, new_probe_database: Callable[[], str]
+) -> None:
+    """Two probe runs must not share a database, or they are one environment.
+
+    Both write the same row, with the same fixed id, through the same probe.
+    Sharing a database would show up as a primary key violation in the second
+    run — or, worse, as the first run's finaliser removing the second run's row.
+    """
+    first, second = new_probe_database(), new_probe_database()
+    assert first != second
+
+    first_result = _run_probe(tmp_path / "one", first, disable_cleanup=True)
+    second_result = _run_probe(tmp_path / "two", second, disable_cleanup=True)
+
+    assert first_result.returncode == 0, first_result.stdout + first_result.stderr
+    assert second_result.returncode == 0, second_result.stdout + second_result.stderr
+    assert _committed_rows(first) == 1
+    assert _committed_rows(second) == 1
+
+
+def test_a_database_carrying_the_old_fixed_name_is_left_alone(
+    tmp_path: Path, new_probe_database: Callable[[], str]
+) -> None:
+    """The name a previous revision hard-coded is now just a name.
+
+    That revision began by dropping `pls_fixture_lifecycle_probe`, so anything
+    a developer happened to keep under that name was destroyed by running the
+    suite. Nothing may drop a database this fixture did not create, and the
+    check is made against a database standing exactly where the old code aimed.
+    """
+    bystander = "pls_fixture_lifecycle_probe"
+    with psycopg.connect(_with_database("postgres"), autocommit=True) as admin:
+        admin.execute(sql.SQL("CREATE DATABASE {name}").format(name=sql.Identifier(bystander)))
+    try:
+        with psycopg.connect(_with_database(bystander)) as connection:
+            with connection.cursor() as cursor:
+                cursor.execute("CREATE TABLE sentinel (note text)")
+                cursor.execute("INSERT INTO sentinel VALUES ('not the suite''s to delete')")
+            connection.commit()
+
+        probe = new_probe_database()
+        assert f"/{bystander}" not in probe
+        result = _run_probe(tmp_path, probe)
+        assert result.returncode == 0, result.stdout + result.stderr
+
+        with psycopg.connect(_with_database(bystander)) as connection:
+            with connection.cursor() as cursor:
+                assert cursor.execute("SELECT note FROM sentinel").fetchall() == [
+                    ("not the suite's to delete",)
+                ]
+    finally:
+        with psycopg.connect(_with_database("postgres"), autocommit=True) as admin:
+            admin.execute(
+                sql.SQL("DROP DATABASE IF EXISTS {name} WITH (FORCE)").format(
+                    name=sql.Identifier(bystander)
+                )
+            )
+
+
+def test_only_a_missing_create_database_right_skips_the_probe(
+    monkeypatch: pytest.MonkeyPatch, new_probe_database: Callable[[], str]
+) -> None:
+    """Every other failure is reported, not turned into a skipped test.
+
+    A skip on `psycopg.Error` swallowed real breakage: a name that already
+    exists, a server that is gone, a DSN that is wrong — all of them became a
+    green run with one fewer test in it. Only the absence of the right to create
+    a database is a statement about the environment rather than about the code.
+    """
+
+    def refuse(*args: object, **kwargs: object) -> None:
+        raise psycopg.errors.DuplicateDatabase("database already exists")
+
+    monkeypatch.setattr(psycopg, "connect", refuse)
+    try:
+        new_probe_database()
+    except psycopg.errors.DuplicateDatabase:
+        return
+    except BaseException as raised:  # pytest's Skipped is a BaseException
+        pytest.fail(
+            "a duplicate database name was turned into"
+            f" {type(raised).__name__}: {raised}."
+            " A skip would make this very test disappear instead of failing,"
+            " which is the behaviour it exists to rule out."
+        )
+    pytest.fail("the duplicate database name was not reported at all")
