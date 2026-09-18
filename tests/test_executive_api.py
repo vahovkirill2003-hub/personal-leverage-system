@@ -1762,256 +1762,74 @@ def test_a_missing_fact_is_named_rather_than_reported_as_no_rule(
     assert count(db, "SELECT count(*) FROM command_receipt WHERE case_id = %s", (case_id,)) == 0
 
 
-# --- the linked-case commit (§3.6, R78) ------------------------------------
+# --- the linked-case commit stays closed, and says on what (§3.6, R78) -----
 
 
-def _no_experiment_is_active(connection: psycopg.Connection) -> None:
-    """The world R78 lives in: the old case is closed, so no experiment is active.
+def test_a_linked_case_is_refused_and_writes_nothing(db: psycopg.Connection) -> None:
+    """R78 is the only rule of §3.6, and it has no contract here.
 
-    The suite shares one database and other tests leave the single-user slot
-    held on purpose. Releasing it here sets up this rule's precondition rather
-    than working around it — that the slot must be free is checked by
-    `test_a_second_case_cannot_take_the_occupied_slot`, on the same
-    precondition, and is not what these tests are about.
+    It was briefly given one, on a reading of `03 v2.2` §16.1 строка 2 that took
+    "требуется подтверждение Кирилла" to mean a user event of this case. That is
+    not the accepted model of a confirmation, and the reading was loose enough
+    to accept a user event recorded for some other decision entirely: `case_id`
+    and `actor_type` say who acted and on which case, never what they agreed to.
+
+    What is checked here is that the route is refused outright and that the
+    refusal writes nothing — no case, no slot, no link, and no receipt a repeat
+    could replay — and that the refusal names what it is waiting for.
     """
-    with connection.cursor() as cursor:
-        cursor.execute("DELETE FROM active_experiment_slot")
-    connection.commit()
-
-
-def _confirmation_event(connection: psycopg.Connection, case_id: UUID) -> UUID:
-    """A recorded decision of Кирилл's on this case, as `03` §16.1 requires."""
-    event_id = uuid7()
-    with connection.cursor() as cursor:
-        cursor.execute(
-            "INSERT INTO event (id, case_id, type, actor_type, occurred_at)"
-            " VALUES (%s, %s, 'USER_DECISION_RECORDED', 'user', now())",
-            (event_id, case_id),
-        )
-    connection.commit()
-    return event_id
-
-
-def _register_late_response(connection: psycopg.Connection, case_id: UUID, key: str) -> None:
-    """R77 by its own command, because R78 may only follow it (§3.6 п. 1)."""
+    old_case = seed_case(db, state="CLOSED_NOT_COUNTED", terminal=True)
     execute_trigger(
-        connection,
+        db,
         TriggerCommand(
             trigger_id="LATE_EXTERNAL_RESPONSE_RECEIVED",
             actor_type="system",
-            idempotency_key=key,
-            case_id=case_id,
+            idempotency_key="lc-late",
+            case_id=old_case,
             expected_case_version=1,
             payload=late_evidence_payload(),
         ),
     )
-
-
-def linked_case_payload(confirmation: UUID, **overrides: object) -> dict[str, object]:
-    payload: dict[str, object] = {
-        "relation_type": "late_response_requires_new_decision",
-        "old_question_ref": "synthetic://question/old",
-        "new_question_ref": "synthetic://question/new",
-        "baseline_difference_ref": "synthetic://baseline/difference",
-        "user_confirmation_event_id": confirmation,
-        "message_ref": "synthetic://message/2",
-        "materials_ref": "synthetic://materials/2",
-        "baseline_ref": "synthetic://baseline/2",
-        "timezone": "UTC",
-    }
-    payload.update(overrides)
-    return payload
-
-
-def test_a_late_response_starts_a_linked_case_and_leaves_the_old_one_closed(
-    db: psycopg.Connection,
-) -> None:
-    """§3.6: the new case is created beside the old one, which does not move.
-
-    Everything the old case carries — state, status, version, terminal lock — is
-    what makes it counted or not counted, so a commit that started a new case by
-    disturbing any of it would rewrite a finished pilot cycle.
-    """
-    _no_experiment_is_active(db)
-    old_case = seed_case(db, state="CLOSED_NOT_COUNTED", terminal=True)
-    _register_late_response(db, old_case, "lc-late-1")
-    confirmation = _confirmation_event(db, old_case)
-    before = case_snapshot(db, old_case)
-
-    result = execute_trigger(
-        db,
-        TriggerCommand(
-            trigger_id="TR_LATE_RESPONSE_REQUIRES_NEW_CASE",
-            actor_type="user",
-            idempotency_key="lc-1",
-            case_id=old_case,
-            expected_case_version=1,
-            payload=linked_case_payload(confirmation),
-        ),
-    )
-
-    assert result.rule_id == "R78"
-    assert result.outcome_kind is OutcomeKind.LINKED_CASE_CREATION
-    assert result.case_id == old_case
-    assert result.to_state is None
-    assert result.case_version_after == result.case_version_before == 1
-    assert result.linked_case_id is not None and result.linked_case_id != old_case
-
-    # The old case is untouched, and still the only terminal one.
-    assert case_snapshot(db, old_case) == before
-    assert count(db, "SELECT count(*) FROM state_transition WHERE case_id = %s", (old_case,)) == 1
-
-    # The new case exists, at the beginning, holding the slot.
-    with db.cursor() as cursor:
-        new_facts = load_case_facts(cursor, result.linked_case_id, lock=False)
-    assert (new_facts.current_state, new_facts.current_status, new_facts.case_version) == (
-        "INTAKE",
-        None,
-        1,
-    )
-    assert (
-        count(
-            db,
-            "SELECT count(*) FROM active_experiment_slot WHERE case_id = %s",
-            (result.linked_case_id,),
-        )
-        == 1
-    )
-
-    # The link itself, and the genesis transition that belongs to the new case.
+    # A user event of this very case — the shape the withdrawn check accepted.
+    unrelated_decision = uuid7()
     with db.cursor() as cursor:
         cursor.execute(
-            "SELECT relation_type, old_question_ref, new_question_ref, baseline_difference_ref"
-            " FROM linked_case WHERE old_case_id = %s AND new_case_id = %s",
-            (old_case, result.linked_case_id),
+            "INSERT INTO event (id, case_id, type, actor_type, occurred_at)"
+            " VALUES (%s, %s, 'USER_DEFERRED', 'user', now())",
+            (unrelated_decision, old_case),
         )
-        assert cursor.fetchone() == (
-            "late_response_requires_new_decision",
-            "synthetic://question/old",
-            "synthetic://question/new",
-            "synthetic://baseline/difference",
-        )
-        cursor.execute(
-            "SELECT case_id, from_state, to_state FROM state_transition WHERE id = %s",
-            (result.transition_id,),
-        )
-        assert cursor.fetchone() == (result.linked_case_id, None, "INTAKE")
+    db.commit()
 
-    # Nothing is carried over (`14 v0.4` §3, anti-inheritance).
-    for table in ("gate_record", "consent", "authority_grant", "late_evidence"):
-        column = "terminal_case_id" if table == "late_evidence" else "case_id"
-        assert (
-            count(db, f"SELECT count(*) FROM {table} WHERE {column} = %s", (result.linked_case_id,))
-            == 0
-        )
-
-
-def test_a_linked_case_without_a_registered_late_response_writes_nothing(
-    db: psycopg.Connection,
-) -> None:
-    """§16.1 строка 2: the response must be registered before it can justify a case.
-
-    The refusal is the substantive one for this rule — the ordering it depends
-    on — and it must leave the database exactly as it was: no case, no slot, no
-    link, and no receipt that a repeat could replay.
-    """
-    _no_experiment_is_active(db)
-    old_case = seed_case(db, state="CLOSED_NOT_COUNTED", terminal=True)
-    confirmation = _confirmation_event(db, old_case)
     cases_before = count(db, "SELECT count(*) FROM case_record", ())
     links_before = count(db, "SELECT count(*) FROM linked_case", ())
 
-    with pytest.raises(PreconditionFailed) as raised:
+    with pytest.raises(RuleNotExecutable) as raised:
         execute_trigger(
             db,
             TriggerCommand(
                 trigger_id="TR_LATE_RESPONSE_REQUIRES_NEW_CASE",
                 actor_type="user",
-                idempotency_key="lc-2",
+                idempotency_key="lc-1",
                 case_id=old_case,
                 expected_case_version=1,
-                payload=linked_case_payload(confirmation),
+                payload={"user_confirmation_event_id": unrelated_decision},
             ),
         )
-    assert "R77 has not run" in str(raised.value)
+
+    reason = str(raised.value)
+    assert "decision_intent" in reason and "TB-09" in reason
+    assert "late_evidence" in reason
 
     assert count(db, "SELECT count(*) FROM case_record", ()) == cases_before
     assert count(db, "SELECT count(*) FROM linked_case", ()) == links_before
-    assert count(db, "SELECT count(*) FROM active_experiment_slot", ()) == 0
     assert (
-        count(db, "SELECT count(*) FROM command_receipt WHERE idempotency_key = %s", ("lc-2",)) == 0
+        count(db, "SELECT count(*) FROM command_receipt WHERE idempotency_key = %s", ("lc-1",)) == 0
     )
-
-
-def test_a_repeated_linked_case_command_creates_no_second_case(
-    db: psycopg.Connection,
-) -> None:
-    """A repeat returns the first outcome; it does not start another case.
-
-    The slot would refuse a second case anyway, but that is not the reason this
-    holds: the repeat never reaches the slot, because the command key is
-    recognised first and the stored outcome is returned verbatim.
-    """
-    _no_experiment_is_active(db)
-    old_case = seed_case(db, state="CLOSED_NOT_COUNTED", terminal=True)
-    _register_late_response(db, old_case, "lc-late-3")
-    confirmation = _confirmation_event(db, old_case)
-    command = TriggerCommand(
-        trigger_id="TR_LATE_RESPONSE_REQUIRES_NEW_CASE",
-        actor_type="user",
-        idempotency_key="lc-3",
-        case_id=old_case,
-        expected_case_version=1,
-        payload=linked_case_payload(confirmation),
+    # The old case is not disturbed by the refusal either.
+    with db.cursor() as cursor:
+        facts = load_case_facts(cursor, old_case, lock=False)
+    assert (facts.current_state, facts.current_status, facts.case_version) == (
+        "CLOSED_NOT_COUNTED",
+        "CLOSED_NOT_COUNTED",
+        1,
     )
-
-    first = execute_trigger(db, command)
-    second = execute_trigger(db, command)
-
-    assert second.replayed is True
-    assert second.linked_case_id == first.linked_case_id
-    assert second.transition_id == first.transition_id
-    assert second.event_id == first.event_id
-    assert count(db, "SELECT count(*) FROM linked_case WHERE old_case_id = %s", (old_case,)) == 1
-    # Scoped to this case: the suite shares one database, so a global count
-    # would be answering about other tests' cases rather than about the repeat.
-    assert (
-        count(
-            db,
-            "SELECT count(*) FROM case_record WHERE id IN"
-            " (SELECT new_case_id FROM linked_case WHERE old_case_id = %s)",
-            (old_case,),
-        )
-        == 1
-    )
-
-
-def test_a_linked_case_needs_a_confirmation_of_this_case(db: psycopg.Connection) -> None:
-    """§16.1 строка 2: "Да для запуска нового кейса", and it must be his, here.
-
-    Registering the late response needs no confirmation (R77); starting a case
-    on the strength of it always does. A confirmation recorded against another
-    case is not one for this one — otherwise any user event anywhere would let a
-    new case be launched off somebody else's closed pilot.
-    """
-    _no_experiment_is_active(db)
-    old_case = seed_case(db, state="CLOSED_NOT_COUNTED", terminal=True)
-    _register_late_response(db, old_case, "lc-late-4")
-    other_case = seed_case(db)
-    foreign = _confirmation_event(db, other_case)
-
-    with pytest.raises(PreconditionFailed) as raised:
-        execute_trigger(
-            db,
-            TriggerCommand(
-                trigger_id="TR_LATE_RESPONSE_REQUIRES_NEW_CASE",
-                actor_type="user",
-                idempotency_key="lc-4",
-                case_id=old_case,
-                expected_case_version=1,
-                payload=linked_case_payload(foreign),
-            ),
-        )
-    assert "belongs to another case" in str(raised.value)
-    assert count(db, "SELECT count(*) FROM linked_case WHERE old_case_id = %s", (old_case,)) == 0
-    assert count(db, "SELECT count(*) FROM active_experiment_slot", ()) == 0
