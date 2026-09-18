@@ -202,6 +202,10 @@ class ExecutionResult:
     to_state: str | None
     case_version_before: int
     case_version_after: int
+    #: The case a linked-case commit created (§3.6). `case_id` stays the case the
+    #: command addressed — the old, terminal one, which is not modified — so the
+    #: new case needs a field of its own rather than quietly replacing it.
+    linked_case_id: UUID | None = None
     replayed: bool = False
     fingerprint: str = ""
 
@@ -224,6 +228,9 @@ class ExecutionResult:
                 "to_state": self.to_state,
                 "case_version_before": self.case_version_before,
                 "case_version_after": self.case_version_after,
+                "linked_case_id": (
+                    None if self.linked_case_id is None else str(self.linked_case_id)
+                ),
             },
             ensure_ascii=False,
             sort_keys=True,
@@ -234,6 +241,7 @@ class ExecutionResult:
     def from_receipt(cls, stored: str) -> ExecutionResult:
         record = json.loads(stored)
         transition = record["transition_id"]
+        linked = record.get("linked_case_id")
         return cls(
             fingerprint=record.get("fingerprint", ""),
             rule_id=record["rule_id"],
@@ -245,6 +253,7 @@ class ExecutionResult:
             to_state=record["to_state"],
             case_version_before=record["case_version_before"],
             case_version_after=record["case_version_after"],
+            linked_case_id=None if linked is None else UUID(linked),
             replayed=True,
         )
 
@@ -314,6 +323,25 @@ DISMISSAL_SCHEMA = CommandSchema(
 
 CREATION_SCHEMA = CommandSchema(
     {
+        "message_ref": Field(str),
+        "materials_ref": Field(str),
+        "baseline_ref": Field(str),
+        "timezone": Field(str),
+        "depth_level": Field(str, required=False),
+    }
+)
+
+#: `03 v2.2` §16.1 строка 2 and `17 v0.4` §3.6. The link's own fields, the
+#: confirmation Кирилл must give before a new case is launched, and the fields
+#: the creation protocol needs for that case: the new case is created by §3.7,
+#: and §3.7 cannot invent a question or a baseline for it.
+LINKED_CASE_SCHEMA = CommandSchema(
+    {
+        "relation_type": Field(str),
+        "old_question_ref": Field(str),
+        "new_question_ref": Field(str),
+        "baseline_difference_ref": Field(str),
+        "user_confirmation_event_id": Field(UUID),
         "message_ref": Field(str),
         "materials_ref": Field(str),
         "baseline_ref": Field(str),
@@ -793,6 +821,55 @@ def _confirmation_present_when_the_ground_is_kirill(
     return True, "an explicit user confirmation of this case is recorded"
 
 
+def _the_late_response_is_registered(
+    cursor: psycopg.Cursor,
+    facts: CaseFacts,
+    context: ResolutionContext,
+    command: TriggerCommand,
+) -> GuardVerdict:
+    """`03 v2.2` §16.1 строка 2, first half of the guard column.
+
+    "Ответ зарегистрирован как late evidence" is an ordering requirement, and it
+    is checkable here rather than assumed: R77 registers the response by its own
+    command (§3.5), and this rule may only follow it. Launching a linked case for
+    a response nobody registered would put the new case's justification outside
+    the ledger.
+    """
+    if not _scalar(
+        cursor,
+        "SELECT EXISTS (SELECT 1 FROM late_evidence WHERE terminal_case_id = %s)",
+        (facts.case_id,),
+    ):
+        return False, "no late evidence is registered for this case; R77 has not run"
+    return True, "the late response is registered as late evidence"
+
+
+def _the_new_case_is_confirmed(
+    cursor: psycopg.Cursor,
+    facts: CaseFacts,
+    context: ResolutionContext,
+    command: TriggerCommand,
+) -> GuardVerdict:
+    """`03 v2.2` §16.1 строка 2: "Да для запуска нового кейса".
+
+    Registering a late response needs no confirmation; starting a new case on
+    the strength of it always does. Checked the same way R69's confirmation is:
+    the event must exist, belong to this case and have been raised by the user.
+    An id that points at nothing, or at another case's event, is not one.
+    """
+    confirmation = command.payload["user_confirmation_event_id"]
+    cursor.execute("SELECT case_id, actor_type FROM event WHERE id = %s", (confirmation,))
+    row = cursor.fetchone()
+    if row is None:
+        return False, "the confirmation event does not exist"
+    event_case, actor_type = row
+    if event_case != facts.case_id:
+        return False, "the confirmation event belongs to another case"
+    if actor_type != "user":
+        return False, f"the confirmation was raised by {actor_type}, not by Кирилл"
+    return True, "Кирилл confirmed the launch of the new case"
+
+
 def _slot_is_free_for_a_new_case(
     cursor: psycopg.Cursor,
     facts: CaseFacts | None,
@@ -858,11 +935,6 @@ CLOSED_RULE_REASONS: dict[str, str] = {
         " That fact has no canonical source yet — it is TB-10's `PAUSED_USER`"
         " record — and the commit itself is the same non-transition commit R63"
         " already runs"
-    ),
-    "R78": (
-        "`03 v2.2` §16.1 строка 2 requires the late response to be registered"
-        " first (R77) and the launch of the new case confirmed; the ordering"
-        " check and the confirmation belong to TB-09's authority contour"
     ),
 }
 
@@ -1194,6 +1266,111 @@ def _apply_transition(
     )
 
 
+def _write_linked_case(
+    cursor: psycopg.Cursor,
+    command: TriggerCommand,
+    facts: CaseFacts,
+    resolution: Resolution,
+    outcomes: tuple[GuardOutcome, ...],
+    moment: datetime,
+    ids: dict[str, UUID],
+) -> ExecutionResult:
+    """§3.6 — linked-case commit for `LINKED_CASE_CREATION` (R78).
+
+    The old case is not touched at all: no state, no status, no version, no
+    counting. Everything written here belongs either to the new case or to the
+    link between the two, which is what keeps `03 v2.2` §16.1's "старый статус
+    неизменен" true by construction rather than by a check afterwards.
+
+    The new case is created by the creation protocol of §3.7 — the same event
+    and the same genesis transition R01 writes, because §16.1 says the new case
+    starts through `CASE_SUBMITTED` like any other. Nothing is carried over:
+    grants, consents, gate records and the return counter have no copying
+    mechanism at all (`14 v0.4` §3, anti-inheritance), so the new case begins
+    from nothing and is checked for relevance again.
+    """
+    payload = command.payload
+    new_case_id = ids["case"]
+
+    cursor.execute(
+        """
+        INSERT INTO case_record
+          (id, created_at, current_state, current_status, case_version, depth_level, timezone)
+        VALUES (%s, %s, 'INTAKE', NULL, 1, %s, %s)
+        """,
+        (new_case_id, moment, payload.get("depth_level", "std"), payload["timezone"]),
+    )
+    cursor.execute(
+        "INSERT INTO active_experiment_slot (user_scope, case_id) VALUES ('single-user', %s)",
+        (new_case_id,),
+    )
+    append_event(
+        cursor,
+        EventRecord(
+            id=ids["event"],
+            type="CASE_SUBMITTED",
+            actor_type=command.actor_type,
+            case_id=new_case_id,
+            actor_id=command.actor_id,
+            occurred_at=moment,
+            # The confirmation belongs to the old case, so this is the one link
+            # in the ledger itself between the response that arrived there and
+            # the case it caused. The `linked_case` row below is the canonical
+            # one; this only keeps the trail readable.
+            causation_id=payload["user_confirmation_event_id"],  # type: ignore[arg-type]
+            payload_ref=(
+                f"rule={resolution.rule.id};message={payload['message_ref']};"
+                f"materials={payload['materials_ref']};baseline={payload['baseline_ref']}"
+            ),
+        ),
+    )
+    append_state_transition(
+        cursor,
+        StateTransitionRecord(
+            id=ids["transition"],
+            case_id=new_case_id,
+            event_id=ids["event"],
+            from_state=None,
+            to_state="INTAKE",
+            guard_results_ref=serialize_guard_results(outcomes),
+            case_version_before=0,
+            case_version_after=1,
+        ),
+    )
+    cursor.execute(
+        """
+        INSERT INTO linked_case
+          (id, old_case_id, new_case_id, relation_type, old_question_ref, new_question_ref,
+           baseline_difference_ref)
+        VALUES (%s, %s, %s, %s, %s, %s, %s)
+        """,
+        (
+            uuid7(),
+            facts.case_id,
+            new_case_id,
+            payload["relation_type"],
+            payload["old_question_ref"],
+            payload["new_question_ref"],
+            payload["baseline_difference_ref"],
+        ),
+    )
+    return ExecutionResult(
+        rule_id=resolution.rule.id,
+        outcome_kind=resolution.rule.outcome_kind,
+        case_id=facts.case_id,
+        event_id=ids["event"],
+        # The transition belongs to the new case (§3.2: written only for it).
+        # Reported rather than hidden: it is the one transition this command
+        # produced, and a caller that cannot see it cannot audit the commit.
+        transition_id=ids["transition"],
+        from_state=facts.current_state,
+        to_state=None,
+        case_version_before=facts.case_version,
+        case_version_after=facts.case_version,
+        linked_case_id=new_case_id,
+    )
+
+
 _DISMISSAL_CONTRACT = RuleContract(
     schema=DISMISSAL_SCHEMA,
     preconditions=(
@@ -1220,6 +1397,16 @@ RULE_CONTRACTS: dict[str, RuleContract] = {
     "R07": _DISMISSAL_CONTRACT,
     "R63": _DISMISSAL_CONTRACT,
     "R69": _DISMISSAL_CONTRACT,
+    "R78": RuleContract(
+        schema=LINKED_CASE_SCHEMA,
+        preconditions=(
+            ("the_late_response_is_registered", _the_late_response_is_registered),
+            ("the_new_case_is_confirmed", _the_new_case_is_confirmed),
+            ("slot_is_free", _slot_is_free_for_a_new_case),
+        ),
+        writer=_write_linked_case,
+        subject="создание связанного кейса по позднему ответу",
+    ),
     "R77": RuleContract(
         schema=LATE_EVIDENCE_SCHEMA,
         preconditions=(),
@@ -1348,6 +1535,22 @@ def _expected_result(
             to_state=to_state,
             case_version_before=facts.case_version,
             case_version_after=facts.case_version + 1,
+        )
+
+    if rule.outcome_kind is OutcomeKind.LINKED_CASE_CREATION:
+        # The addressed case keeps its state, status and version; the transition
+        # and the new case id describe what was created beside it (§3.6).
+        return ExecutionResult(
+            rule_id=rule.id,
+            outcome_kind=rule.outcome_kind,
+            case_id=facts.case_id,
+            event_id=ids["event"],
+            transition_id=ids["transition"],
+            from_state=facts.current_state,
+            to_state=None,
+            case_version_before=facts.case_version,
+            case_version_after=facts.case_version,
+            linked_case_id=ids["case"],
         )
 
     # The kinds that write no transition and do not advance the projection.
