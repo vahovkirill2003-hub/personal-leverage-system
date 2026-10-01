@@ -27,6 +27,7 @@ ab485dc31c65edf11539a1089e9ca921c7317bad0138a81a1a589449ada207e5  14-data-model-
 91f425acd40d1dc4b5f7d998839394a77183e0cd37940f4b276e2ab59065aa8c  16-spec-stage-acceptance-log-v1.0.md
 5679fd2a60a4d7edd97764d4e53939d295abfbf3b1f9c8564f9e572b4c16b0ea  16-spec-stage-acceptance-log-v1.1.md
 76a4e7187b25a6bdaedcd47874bf6459f13937824fa7b84c949929fe45c5d23e  16-spec-stage-acceptance-log-v1.2.md
+ad6bffc6dc7c34cd46469896cdec0ad733ec1158d5dd33951ffc904628c65644  16-spec-stage-acceptance-log-v1.3.md
 13c31c3ad691a2c891e85dfc28bef2ab8e702daa0695b880d700678b5061a84c  17-state-gate-authority-tech-spec-v0.1.md
 6527859333e950bb862d4701375e611b01c22870d45201847141817ac00f06d3  17-state-gate-authority-tech-spec-v0.2.md
 e23bbc324f9a6adc9c49719895f1317eb36ec72a0d5d65022661670e4b831dbe  17-state-gate-authority-tech-spec-v0.3.md
