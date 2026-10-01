@@ -21,6 +21,7 @@ f8550bfe0d57244e0ea38812338fb597975e11b38c3f30ff339bd0f0e451664b  14-data-model-
 53b38170ec021b966203f14800d52ddace0c524e555730940efd059d749558e6  14-data-model-persistence-spec-v0.2.md
 c140b792241b5b1fae13c996e1767d26ad113922de7e9e7b1fb07a0d5a859596  14-data-model-persistence-spec-v0.3.md
 ab485dc31c65edf11539a1089e9ca921c7317bad0138a81a1a589449ada207e5  14-data-model-persistence-spec-v0.4.md
+c75e708430681fd61061db650a5764e31bc0fcabdab6cc8fac261a1847458558  14-data-model-persistence-spec-v0.5.md
 317b6f925afe43484c74cd47557bc9080ca4fc2b28b205a6c02e73a021e7698f  15-spec-stage-process-deviation-v0.md
 0012efd8a2f27907b46ba3cbcbd5330d0e05a0a1bd6f1ae6ebd0d44013e4b069  16-spec-stage-acceptance-log-v0.md
 91f425acd40d1dc4b5f7d998839394a77183e0cd37940f4b276e2ab59065aa8c  16-spec-stage-acceptance-log-v1.0.md
@@ -28,6 +29,7 @@ ab485dc31c65edf11539a1089e9ca921c7317bad0138a81a1a589449ada207e5  14-data-model-
 6527859333e950bb862d4701375e611b01c22870d45201847141817ac00f06d3  17-state-gate-authority-tech-spec-v0.2.md
 e23bbc324f9a6adc9c49719895f1317eb36ec72a0d5d65022661670e4b831dbe  17-state-gate-authority-tech-spec-v0.3.md
 429466641496025646c7e1019ecb830ad024386eafaa3bca0c37a8528caeadce  17-state-gate-authority-tech-spec-v0.4.md
+dc0d072ed281b8dbbab1a3a0e308eba557e435adea54281be5604c99920a6323  17-state-gate-authority-tech-spec-v0.5.md
 89cdc0322665f6b4a7a1bd90d629be60c61a0abaf6d33850b0374879fc86d1e8  18-agent-context-contracts-v0.md
 4fd768d869372abd240338f98fd0ac8d36b37116b1c15690fd5c8b2c57243932  19-integration-api-spec-v0.md
 cba9aa85d5dde29d287e4c053889bb251aadbdc5e9d180165c1f3d82f273ceea  20-security-threat-model-retention-spec-v0.md
@@ -42,4 +44,5 @@ cba9aa85d5dde29d287e4c053889bb251aadbdc5e9d180165c1f3d82f273ceea  20-security-th
 88454f671b8998aebccc2881cc6023384cf2cb9eb2e37385cb0c5f1f3600b9df  26-implementation-stage-decision-log-v0.3.md
 77c1510591ccd656c8c55c14957ff650a6c00c568f70a530fd4c9c485c317f37  26-implementation-stage-decision-log-v0.4.md
 4db7cedefae636354a091c5b255a1130619b275965dcc9897bcbfb24ca71145b  26-implementation-stage-decision-log-v0.5.md
+115310ae45395ca05a701b703feb57b362fc4b56f0e48ed9e1d35c030339cba1  26-implementation-stage-decision-log-v0.6.md
 2a17cb2d420ffd4c967e325eee76c378dd0b877172e10881184e9783a7aab3de  26-implementation-stage-decision-log-v0.md
