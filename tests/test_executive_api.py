@@ -809,11 +809,17 @@ def test_a_dismissal_without_an_admissible_ground_is_refused(db: psycopg.Connect
     )
 
 
-def test_a_dismissal_on_kirills_decision_needs_his_confirmation(db: psycopg.Connection) -> None:
-    """`03 v2.2` §7 and §10.1: when the outcome is his choice, it must be his."""
+def test_a_dismissal_on_kirills_decision_refuses_for_want_of_a_confirmation(
+    db: psycopg.Connection,
+) -> None:
+    """`03 v2.2` §7 and §10.1: when the outcome is his choice, it must be his.
+
+    No confirmation can be verified here, so the branch is closed and names the
+    dependency instead of accepting a substitute.
+    """
     case_id = seed_case(db)
 
-    with pytest.raises(PreconditionFailed) as raised:
+    with pytest.raises(RuleNotExecutable) as raised:
         execute_trigger(
             db,
             TriggerCommand(
@@ -825,38 +831,89 @@ def test_a_dismissal_on_kirills_decision_needs_his_confirmation(db: psycopg.Conn
                 payload=dismissal_payload(ground="USER_STOPPED_PREPARATION"),
             ),
         )
-    assert "confirmation" in str(raised.value)
+    complaint = str(raised.value)
+    assert "confirmation" in complaint
+    assert "TB-09" in complaint and "`17 v0.5` §4" in complaint
 
 
-def test_a_confirmation_from_another_case_is_not_a_confirmation(db: psycopg.Connection) -> None:
-    """An id that points somewhere is not the same as a confirmation of this."""
+@pytest.mark.parametrize("unrelated_type", ["CASE_SUBMITTED", "USER_DEFERRED"])
+def test_an_unrelated_user_event_of_this_case_is_not_a_confirmation(
+    db: psycopg.Connection, unrelated_type: str
+) -> None:
+    """The defect this closes, measured end to end through `execute_trigger`.
+
+    The withdrawn check read the confirmation event's `case_id` and `actor_type`
+    and nothing else, so any user event of the same case passed — a
+    `CASE_SUBMITTED` that started the entry, or a `USER_DEFERRED` recorded for an
+    entirely different decision. Belonging to the user and to the case says who
+    acted and on which case, never what he agreed to.
+
+    Nothing may be written on the way to the refusal: no dismissal row, no
+    receipt that a repeat could replay, and the slot stays as it was.
+    """
     case_id = seed_case(db)
-    other_case = seed_case(db)
+    unrelated = uuid7()
     with db.cursor() as cursor:
-        cursor.execute("SELECT id FROM event WHERE case_id = %s LIMIT 1", (other_case,))
-        foreign_event = cursor.fetchone()[0]
+        cursor.execute(
+            """
+            INSERT INTO event (id, case_id, type, actor_type, occurred_at)
+            VALUES (%s, %s, %s, 'user', now())
+            """,
+            (unrelated, case_id, unrelated_type),
+        )
+        # The slot is a singleton (`user_scope` is the primary key and is
+        # CHECK-ed to one value), so it is claimed for this case explicitly.
+        cursor.execute("DELETE FROM active_experiment_slot")
+        cursor.execute(
+            "INSERT INTO active_experiment_slot (user_scope, case_id) VALUES (%s, %s)",
+            ("single-user", case_id),
+        )
+    db.commit()
+    before = case_snapshot(db, case_id)
 
-    with pytest.raises(PreconditionFailed) as raised:
+    with pytest.raises(RuleNotExecutable):
         execute_trigger(
             db,
             TriggerCommand(
                 trigger_id="PRE_EXPERIMENT_DISMISSED",
                 actor_type="user",
-                idempotency_key="g3",
+                idempotency_key=f"unrelated-{unrelated_type}",
                 case_id=case_id,
                 expected_case_version=1,
                 payload=dismissal_payload(
-                    ground="USER_STOPPED_PREPARATION", user_confirmation_event_id=foreign_event
+                    ground="USER_STOPPED_PREPARATION", user_confirmation_event_id=unrelated
                 ),
             ),
         )
-    assert "another case" in str(raised.value)
+
+    assert (
+        count(db, "SELECT count(*) FROM pre_experiment_dismissal WHERE case_id = %s", (case_id,))
+        == 0
+    )
+    assert (
+        count(db, "SELECT count(*) FROM active_experiment_slot WHERE case_id = %s", (case_id,)) == 1
+    )
+    assert (
+        count(
+            db,
+            "SELECT count(*) FROM command_receipt WHERE idempotency_key = %s",
+            (f"unrelated-{unrelated_type}",),
+        )
+        == 0
+    )
+    assert count(db, "SELECT count(*) FROM event WHERE case_id = %s", (case_id,)) == 2
+    assert case_snapshot(db, case_id) == before
 
 
-def test_a_suspended_preparation_is_dismissed_only_with_a_real_confirmation(
-    db: psycopg.Connection,
-) -> None:
-    """R69 (`03 v2.2` §10.1) requires the confirmation outright, and it is checked."""
+def test_a_suspended_preparation_closes_the_whole_rule(db: psycopg.Connection) -> None:
+    """R69 (`03 v2.2` §10.1) is the confirmation-dependent branch in full.
+
+    Its qualifier *is* "preparation suspended", the row requires Кирилл's
+    decision outright, and so every execution of it would need a confirmation
+    this layer cannot verify. The rule is therefore closed, not half-run: the
+    refusal comes with the owner named, and a ground that does not depend on his
+    choice does not rescue it, because the resolver reaches R69 either way.
+    """
     case_id = seed_case(db)
     with db.cursor() as cursor:
         cursor.execute(
@@ -876,33 +933,33 @@ def test_a_suspended_preparation_is_dismissed_only_with_a_real_confirmation(
         )
     db.commit()
 
-    with pytest.raises(PreconditionFailed):
-        execute_trigger(
-            db,
-            TriggerCommand(
-                trigger_id="PRE_EXPERIMENT_DISMISSED",
-                actor_type="user",
-                idempotency_key="g4",
-                case_id=case_id,
-                expected_case_version=1,
-                payload=dismissal_payload(ground="OUT_OF_DOMAIN"),
-            ),
-        )
-
-    result = execute_trigger(
-        db,
-        TriggerCommand(
-            trigger_id="PRE_EXPERIMENT_DISMISSED",
-            actor_type="user",
-            idempotency_key="g5",
-            case_id=case_id,
-            expected_case_version=1,
-            payload=dismissal_payload(
+    for key, payload in (
+        ("g4", dismissal_payload(ground="OUT_OF_DOMAIN")),
+        (
+            "g5",
+            dismissal_payload(
                 ground="USER_STOPPED_PREPARATION", user_confirmation_event_id=confirmation
             ),
         ),
+    ):
+        with pytest.raises(RuleNotExecutable) as raised:
+            execute_trigger(
+                db,
+                TriggerCommand(
+                    trigger_id="PRE_EXPERIMENT_DISMISSED",
+                    actor_type="user",
+                    idempotency_key=key,
+                    case_id=case_id,
+                    expected_case_version=1,
+                    payload=payload,
+                ),
+            )
+        assert "R69" in str(raised.value)
+
+    assert (
+        count(db, "SELECT count(*) FROM pre_experiment_dismissal WHERE case_id = %s", (case_id,))
+        == 0
     )
-    assert result.rule_id == "R69"
 
 
 def test_an_expense_blocks_the_dismissal(db: psycopg.Connection) -> None:
@@ -1557,6 +1614,184 @@ def test_the_fingerprint_ignores_who_relayed_the_command(db: psycopg.Connection)
             TriggerCommand(**{**base, "actor_type": "admin"}, actor_id="session-a"),
         )
     assert "different command" in str(raised.value)
+
+
+def test_a_payload_that_differs_only_in_type_is_a_different_command(
+    db: psycopg.Connection,
+) -> None:
+    """The defect this closes, measured end to end through `execute_trigger`.
+
+    The fingerprint rendered every payload value with `str`, so
+    `actual_system_time_sec=42` and `actual_system_time_sec="42"` produced the
+    same digest. The string value is one the schema rejects — and a replay is
+    answered from the receipt, before the schema is reached — so the rejected
+    command came back as the accepted one's success.
+
+    Three things are asserted, in the order they matter: the correct command
+    runs; the same key with a string in place of the number is refused and
+    writes nothing; and the unchanged repeat still replays, so the fix did not
+    buy type-safety by breaking idempotency.
+    """
+    case_id = seed_case(db)
+    base = dict(
+        trigger_id="PRE_EXPERIMENT_DISMISSED",
+        actor_type="user",
+        idempotency_key="typed-1",
+        case_id=case_id,
+        expected_case_version=1,
+    )
+
+    first = execute_trigger(
+        db, TriggerCommand(**base, payload=dismissal_payload(actual_system_time_sec=42))
+    )
+    assert first.replayed is False
+    assert first.fingerprint.startswith("2:")
+
+    with pytest.raises(CommandRejected) as raised:
+        execute_trigger(
+            db, TriggerCommand(**base, payload=dismissal_payload(actual_system_time_sec="42"))
+        )
+    assert "different command" in str(raised.value)
+    assert (
+        count(db, "SELECT count(*) FROM command_receipt WHERE idempotency_key = %s", ("typed-1",))
+        == 1
+    )
+    assert (
+        count(db, "SELECT count(*) FROM pre_experiment_dismissal WHERE case_id = %s", (case_id,))
+        == 1
+    )
+
+    again = execute_trigger(
+        db, TriggerCommand(**base, payload=dismissal_payload(actual_system_time_sec=42))
+    )
+    assert again.replayed is True
+    assert (again.event_id, again.rule_id) == (first.event_id, first.rule_id)
+
+
+def test_the_typed_fingerprint_separates_values_str_would_merge() -> None:
+    """Unit-level: the pairs the old digest collapsed are now distinct.
+
+    `42` against `"42"` is the pair the end-to-end test above drives through the
+    database; the others are the same mistake in the shapes it also takes —
+    `True` against `1` and against `"True"`, `None` against `"None"`, a float
+    against the int it prints like. Each pair must differ, and each value must
+    still equal itself.
+    """
+    from pls.state_machine.executive import command_fingerprint
+
+    def fp(value: object) -> str:
+        return command_fingerprint(
+            TriggerCommand(
+                trigger_id="PRE_EXPERIMENT_DISMISSED",
+                actor_type="user",
+                idempotency_key="k",
+                case_id=None,
+                expected_case_version=None,
+                payload={"ground": "OUT_OF_DOMAIN", "probe": value},
+            )
+        )
+
+    for left, right in (
+        (42, "42"),
+        (True, 1),
+        (True, "True"),
+        (None, "None"),
+        (42.0, 42),
+        (1.5, "1.5"),
+    ):
+        assert fp(left) != fp(right), (left, right)
+        assert fp(left) == fp(left)
+
+
+def test_a_receipt_from_an_earlier_fingerprint_version_is_not_replayed(
+    db: psycopg.Connection,
+) -> None:
+    """Compatibility with stored receipts, stated rather than assumed.
+
+    A receipt written by an earlier build carries the untagged digest of the
+    type-blind function, or no digest at all. Comparing this build's digest
+    against it would compare two different functions, and answering the repeat
+    without comparing anything is the hole the version tag closes. Both are
+    refused, with the cause named — and the refusal writes nothing, so the
+    caller loses the replay, never gains a second effect. The receipt itself is
+    append-only and stays where it is.
+    """
+    case_id = seed_case(db)
+    for key, stored in (("legacy-digest", "b" * 64), ("legacy-absent", "")):
+        with db.cursor() as cursor:
+            cursor.execute(
+                """
+                INSERT INTO command_receipt
+                  (id, command_type, idempotency_key, case_id, actor_type, outcome_ref,
+                   outcome_kind)
+                VALUES (%s, 'PRE_EXPERIMENT_DISMISSED', %s, %s, 'user', %s, 'applied')
+                """,
+                (
+                    uuid7(),
+                    key,
+                    case_id,
+                    ExecutionResult(
+                        rule_id="R03",
+                        outcome_kind=OutcomeKind.ADMINISTRATIVE_DISPOSITION,
+                        case_id=case_id,
+                        event_id=uuid7(),
+                        transition_id=None,
+                        from_state="INTAKE",
+                        to_state=None,
+                        case_version_before=1,
+                        case_version_after=1,
+                        fingerprint=stored,
+                    ).as_receipt(),
+                ),
+            )
+        db.commit()
+
+        with pytest.raises(CommandRejected) as raised:
+            execute_trigger(
+                db,
+                TriggerCommand(
+                    trigger_id="PRE_EXPERIMENT_DISMISSED",
+                    actor_type="user",
+                    idempotency_key=key,
+                    case_id=case_id,
+                    expected_case_version=1,
+                    payload=dismissal_payload(),
+                ),
+            )
+        complaint = str(raised.value)
+        assert "fingerprint version 2" in complaint
+        assert ("no fingerprint at all" if not stored else "untagged digest") in complaint
+        assert (
+            count(
+                db,
+                "SELECT count(*) FROM pre_experiment_dismissal WHERE case_id = %s",
+                (case_id,),
+            )
+            == 0
+        )
+
+
+def test_a_payload_value_the_fingerprint_cannot_represent_is_refused() -> None:
+    """A type with no tag is refused, not stringified.
+
+    Falling back to `str` for an unforeseen type would reopen the defect for
+    exactly the values nobody thought about, which is where it hid the first
+    time.
+    """
+    from pls.state_machine.executive import FingerprintNotRepresentable, command_fingerprint
+
+    with pytest.raises(FingerprintNotRepresentable) as raised:
+        command_fingerprint(
+            TriggerCommand(
+                trigger_id="PRE_EXPERIMENT_DISMISSED",
+                actor_type="user",
+                idempotency_key="k",
+                case_id=None,
+                expected_case_version=None,
+                payload={"probe": object()},
+            )
+        )
+    assert "no representation" in str(raised.value)
 
 
 def test_the_single_user_scope_is_enforced_by_the_database(db: psycopg.Connection) -> None:
