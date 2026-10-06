@@ -834,6 +834,29 @@ CONFIRMATION_DEPENDENCY = (
 )
 
 
+#: The ground on which `03` makes the confirmement conditional on something this
+#: layer cannot read: whether the outcome depends on Кирилл's own decision.
+GROUND_OF_UNDETERMINED_DEPENDENCE = "RELEVANCE_LOST"
+
+#: Why a dismissal on a lost relevance refuses rather than running or asking.
+RELEVANCE_DEPENDENCE_UNDETERMINED = (
+    "`03 v2.2` §9 строка 15 (R63) and строка 6 (R54) both require the"
+    " confirmation of Кирилл «если зависит от решения Кирилла», and neither `03`"
+    " nor `14 v0.5` nor `17 v0.5` says when a lost relevance depends on his"
+    " decision and when it does not. The two cases are real and opposite: an"
+    " external deadline that has passed is a fact about the world, while his own"
+    " statement that the matter no longer interests him is his decision wearing"
+    " the form of a fact. Nothing stored distinguishes them — the record of the"
+    " loss carries no provenance of the fact, and `actor_type` names who wrote"
+    " the row, not where the fact came from, so a document he uploaded and a"
+    " note he typed look alike. Until a criterion is accepted and a"
+    " discriminator is stored, a dismissal on this ground is refused: running it"
+    " would close an entry on his own say-so with no confirmation at all, and"
+    " demanding a confirmation would invent a requirement `03` makes"
+    " conditional. The classification is a product decision, not this layer's"
+)
+
+
 def _confirmation_present_when_the_ground_is_kirill(
     cursor: psycopg.Cursor,
     facts: CaseFacts,
@@ -857,9 +880,16 @@ def _confirmation_present_when_the_ground_is_kirill(
     """
     ground = command.payload.get("ground")
     suspended = context.preparation_suspended
-    required = ground == GROUND_REQUIRING_CONFIRMATION or suspended
 
-    if not required:
+    # A lost relevance is the third branch, and it is the one that cannot even
+    # be *classified* here, let alone verified. Refused before the two that can.
+    if ground == GROUND_OF_UNDETERMINED_DEPENDENCE:
+        raise RuleNotExecutable(
+            "a dismissal on the ground of a lost relevance (`03 v2.2` §9 строки 6, 15)"
+            f" cannot be classified here. {RELEVANCE_DEPENDENCE_UNDETERMINED}"
+        )
+
+    if ground != GROUND_REQUIRING_CONFIRMATION and not suspended:
         return True, "the outcome does not depend on Кирилл's choice"
     raise RuleNotExecutable(
         f"{resolution_ground(ground, suspended)} depends on Кирилл's confirmation,"

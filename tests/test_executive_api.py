@@ -1900,51 +1900,51 @@ def test_the_single_user_scope_is_enforced_by_the_database(db: psycopg.Connectio
 
 
 @pytest.mark.parametrize("state", ["INTAKE", "CLARIFICATION", "FACT_UNKNOWN_MAPPING"])
-def test_a_lost_relevance_before_planning_ends_the_entry_without_a_transition(
+def test_a_lost_relevance_is_refused_because_its_dependence_cannot_be_classified(
     db: psycopg.Connection, state: str
 ) -> None:
-    """`03 v2.2` §9 строка 15 (R63) runs the same non-transition commit as R03.
+    """The defect this closes, measured end to end through `execute_trigger`.
 
-    The entry is closed administratively: a dismissal row appears, and the case
-    itself is left exactly as it was — `17 v0.4` §3.2 gives
-    `ADMINISTRATIVE_DISPOSITION` no `state_transition` and no version bump.
+    Until this fix, R63 ran here and wrote the dismissal with **no confirmation
+    of any kind** — preparation was active, so the confirmation check asked
+    nothing, and `G27` accepted the ground because the trigger is named
+    `RELEVANCE_LOST`. So an entry closed on the strength of a trigger
+    identifier, while `03 v2.2` §9 строка 15 requires Кирилл's confirmation
+    «если зависит от решения Кирилла» — and nothing stored says whether it does.
+
+    Neither answer may be improvised: running it closes an entry on his own
+    say-so unconfirmed, and demanding a confirmation invents a requirement `03`
+    makes conditional. So the branch refuses, names the dependency, and writes
+    nothing — not the dismissal, not the event, not a receipt a repeat could
+    replay, and the case is left as it was.
     """
     case_id = seed_case(db, state=state)
     before = case_snapshot(db, case_id)
-    transitions_before = count(
-        db, "SELECT count(*) FROM state_transition WHERE case_id = %s", (case_id,)
-    )
+    key = f"rel-{state}"
 
-    result = execute_trigger(
-        db,
-        TriggerCommand(
-            trigger_id="RELEVANCE_LOST",
-            actor_type="user",
-            idempotency_key=f"rel-{state}",
-            case_id=case_id,
-            expected_case_version=1,
-            payload=dismissal_payload(ground="RELEVANCE_LOST"),
-        ),
-    )
-
-    assert result.rule_id == "R63"
-    assert result.outcome_kind is OutcomeKind.ADMINISTRATIVE_DISPOSITION
-    assert result.transition_id is None
-    assert result.to_state is None
-    assert result.case_version_after == result.case_version_before == 1
-
-    with db.cursor() as cursor:
-        cursor.execute(
-            "SELECT applied_rule, disposition, stage FROM pre_experiment_dismissal"
-            " WHERE case_id = %s",
-            (case_id,),
+    with pytest.raises(RuleNotExecutable) as raised:
+        execute_trigger(
+            db,
+            TriggerCommand(
+                trigger_id="RELEVANCE_LOST",
+                actor_type="user",
+                idempotency_key=key,
+                case_id=case_id,
+                expected_case_version=1,
+                payload=dismissal_payload(ground="RELEVANCE_LOST"),
+            ),
         )
-        assert cursor.fetchone() == ("R63", "PRE_EXPERIMENT_DISMISSED", state)
-    assert case_snapshot(db, case_id) == before
+    complaint = str(raised.value)
+    assert "§9 строка 15" in complaint
+    assert "provenance" in complaint and "actor_type" in complaint
+
     assert (
-        count(db, "SELECT count(*) FROM state_transition WHERE case_id = %s", (case_id,))
-        == transitions_before
+        count(db, "SELECT count(*) FROM pre_experiment_dismissal WHERE case_id = %s", (case_id,))
+        == 0
     )
+    assert count(db, "SELECT count(*) FROM event WHERE case_id = %s", (case_id,)) == 1
+    assert count(db, "SELECT count(*) FROM command_receipt WHERE idempotency_key = %s", (key,)) == 0
+    assert case_snapshot(db, case_id) == before
 
 
 def test_the_dismissal_records_the_event_that_happened(db: psycopg.Connection) -> None:
@@ -1955,9 +1955,13 @@ def test_the_dismissal_records_the_event_that_happened(db: psycopg.Connection) -
     would report an event that did not happen and, worse, lose the relevance
     loss — the fact `G27` reads back when a later command cites it.
     """
+    # The R63 leg cannot be exercised until the dependence of a lost relevance
+    # on Кирилл's decision is classified: that ground now refuses. What the leg
+    # proved — that the trigger, not the disposition, is the event written — is
+    # still proved by R03 here and by the synthetic contract of
+    # `test_executive_mechanism.py`, which runs the real writer on a free pair.
     for trigger_id, ground, expected_rule in (
         ("PRE_EXPERIMENT_DISMISSED", "OUT_OF_DOMAIN", "R03"),
-        ("RELEVANCE_LOST", "RELEVANCE_LOST", "R63"),
     ):
         case_id = seed_case(db)
         result = execute_trigger(
@@ -2017,18 +2021,27 @@ def test_a_cited_relevance_loss_must_already_be_recorded(db: psycopg.Connection)
         )
     db.commit()
 
-    result = execute_trigger(
-        db,
-        TriggerCommand(
-            trigger_id="PRE_EXPERIMENT_DISMISSED",
-            actor_type="user",
-            idempotency_key="cite-2",
-            case_id=case_id,
-            expected_case_version=1,
-            payload=dismissal_payload(ground="RELEVANCE_LOST"),
-        ),
+    # With the event recorded, `G27` is satisfied and the command reaches the
+    # preconditions — where the ground is refused for a different reason, which
+    # is the point of running it this far: the guard and the classification are
+    # separate gates, and the second one is the one that is still open.
+    with pytest.raises(RuleNotExecutable) as refused:
+        execute_trigger(
+            db,
+            TriggerCommand(
+                trigger_id="PRE_EXPERIMENT_DISMISSED",
+                actor_type="user",
+                idempotency_key="cite-2",
+                case_id=case_id,
+                expected_case_version=1,
+                payload=dismissal_payload(ground="RELEVANCE_LOST"),
+            ),
+        )
+    assert "cannot be classified here" in str(refused.value)
+    assert (
+        count(db, "SELECT count(*) FROM pre_experiment_dismissal WHERE case_id = %s", (case_id,))
+        == 0
     )
-    assert result.rule_id == "R03"
 
 
 def test_a_missing_fact_is_named_rather_than_reported_as_no_rule(
