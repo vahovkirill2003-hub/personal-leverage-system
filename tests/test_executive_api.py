@@ -905,6 +905,74 @@ def test_an_unrelated_user_event_of_this_case_is_not_a_confirmation(
     assert case_snapshot(db, case_id) == before
 
 
+@pytest.mark.parametrize(
+    "suspended,ground",
+    [
+        (False, "USER_STOPPED_PREPARATION"),
+        (True, "USER_STOPPED_PREPARATION"),
+        (True, "OUT_OF_DOMAIN"),
+    ],
+)
+@pytest.mark.parametrize(
+    "event_type", ["USER_DEFERRED", "CASE_SUBMITTED", "PRE_EXPERIMENT_DISMISSED"]
+)
+def test_a_user_event_cannot_authorise_a_dismissal(
+    db: psycopg.Connection, suspended: bool, ground: str, event_type: str
+) -> None:
+    """The matrix PR #18 added: every branch that needs his decision refuses.
+
+    Three shapes of the branch — the ground that is his choice while preparation
+    runs, the same ground once it is suspended, and a ground that is *not* his
+    choice but on a suspended preparation, which §10.1 still makes his — against
+    three user events of the case, including one of the very type the dismissal
+    writes. All nine refuse, naming the owner, and leave every table as it was.
+    """
+    case_id = seed_case(db)
+    if suspended:
+        db.execute(
+            "INSERT INTO event (id, case_id, type, actor_type, occurred_at)"
+            " VALUES (%s, %s, 'PREPARATION_LIMIT_REACHED', 'system', now())",
+            (uuid7(), case_id),
+        )
+    confirmation = uuid7()
+    db.execute(
+        "INSERT INTO event (id, case_id, type, actor_type, occurred_at)"
+        " VALUES (%s, %s, %s, 'user', now())",
+        (confirmation, case_id, event_type),
+    )
+    db.commit()
+
+    def snapshot() -> tuple[object, ...]:
+        return (
+            db.execute("SELECT * FROM case_record WHERE id = %s", (case_id,)).fetchone(),
+            tuple(
+                count(db, f"SELECT count(*) FROM {table} WHERE case_id = %s", (case_id,))
+                for table in (
+                    "event",
+                    "state_transition",
+                    "pre_experiment_dismissal",
+                    "command_receipt",
+                    "active_experiment_slot",
+                )
+            ),
+        )
+
+    before = snapshot()
+    with pytest.raises(RuleNotExecutable, match="TB-09"):
+        execute_trigger(
+            db,
+            TriggerCommand(
+                "PRE_EXPERIMENT_DISMISSED",
+                "system",
+                f"synthetic-unrelated-{uuid7()}",
+                case_id=case_id,
+                expected_case_version=1,
+                payload=dismissal_payload(ground=ground, user_confirmation_event_id=confirmation),
+            ),
+        )
+    assert snapshot() == before
+
+
 def test_a_suspended_preparation_closes_the_whole_rule(db: psycopg.Connection) -> None:
     """R69 (`03 v2.2` §10.1) is the confirmation-dependent branch in full.
 
@@ -1616,56 +1684,45 @@ def test_the_fingerprint_ignores_who_relayed_the_command(db: psycopg.Connection)
     assert "different command" in str(raised.value)
 
 
-def test_a_payload_that_differs_only_in_type_is_a_different_command(
-    db: psycopg.Connection,
-) -> None:
+def test_a_numeric_payload_cannot_replay_as_a_string(db: psycopg.Connection) -> None:
     """The defect this closes, measured end to end through `execute_trigger`.
 
-    The fingerprint rendered every payload value with `str`, so
-    `actual_system_time_sec=42` and `actual_system_time_sec="42"` produced the
-    same digest. The string value is one the schema rejects — and a replay is
-    answered from the receipt, before the schema is reached — so the rejected
-    command came back as the accepted one's success.
+    Carried over from PR #18, which found the same hole from the other side.
+    The fingerprint rendered payload values with `str`, so
+    `actual_system_time_sec=42` and `actual_system_time_sec="42"` produced one
+    digest; a replay answers from the receipt, so the string value — which the
+    schema rejects — came back as the accepted command's success.
 
-    Three things are asserted, in the order they matter: the correct command
-    runs; the same key with a string in place of the number is refused and
-    writes nothing; and the unchanged repeat still replays, so the fix did not
-    buy type-safety by breaking idempotency.
+    Both layers of the fix are visible here. The digest now carries its version
+    and keeps types, and the replay path holds the repeat to the same typed
+    schema the first execution was held to, so this refusal names the field.
+    The unchanged repeat still replays: type-safety was not bought by breaking
+    idempotency.
     """
     case_id = seed_case(db)
-    base = dict(
-        trigger_id="PRE_EXPERIMENT_DISMISSED",
-        actor_type="user",
-        idempotency_key="typed-1",
+    original = TriggerCommand(
+        "PRE_EXPERIMENT_DISMISSED",
+        "system",
+        f"synthetic-numeric-replay-{uuid7()}",
         case_id=case_id,
         expected_case_version=1,
+        payload=dismissal_payload(actual_system_time_sec=42),
     )
-
-    first = execute_trigger(
-        db, TriggerCommand(**base, payload=dismissal_payload(actual_system_time_sec=42))
-    )
-    assert first.replayed is False
+    first = execute_trigger(db, original)
     assert first.fingerprint.startswith("2:")
 
-    with pytest.raises(CommandRejected) as raised:
+    with pytest.raises(CommandRejected, match="actual_system_time_sec must be"):
         execute_trigger(
-            db, TriggerCommand(**base, payload=dismissal_payload(actual_system_time_sec="42"))
+            db, replace(original, payload=dismissal_payload(actual_system_time_sec="42"))
         )
-    assert "different command" in str(raised.value)
-    assert (
-        count(db, "SELECT count(*) FROM command_receipt WHERE idempotency_key = %s", ("typed-1",))
-        == 1
-    )
+
+    again = execute_trigger(db, original)
+    assert again == replace(first, replayed=True)
+    assert count(db, "SELECT count(*) FROM command_receipt WHERE case_id = %s", (case_id,)) == 1
     assert (
         count(db, "SELECT count(*) FROM pre_experiment_dismissal WHERE case_id = %s", (case_id,))
         == 1
     )
-
-    again = execute_trigger(
-        db, TriggerCommand(**base, payload=dismissal_payload(actual_system_time_sec=42))
-    )
-    assert again.replayed is True
-    assert (again.event_id, again.rule_id) == (first.event_id, first.rule_id)
 
 
 def test_the_typed_fingerprint_separates_values_str_would_merge() -> None:
@@ -1761,6 +1818,11 @@ def test_a_receipt_from_an_earlier_fingerprint_version_is_not_replayed(
         complaint = str(raised.value)
         assert "fingerprint version 2" in complaint
         assert ("no fingerprint at all" if not stored else "untagged digest") in complaint
+        # The refusal sends the caller to the stored outcome, and must not offer
+        # a fresh key: that would execute an already-executed command again.
+        assert "command_receipt.outcome_ref" in complaint
+        assert "not the remedy" in complaint
+        assert "needs a new key" not in complaint
         assert (
             count(
                 db,

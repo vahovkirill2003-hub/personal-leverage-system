@@ -1360,6 +1360,23 @@ def _replay(cursor: psycopg.Cursor, command: TriggerCommand) -> ExecutionResult 
         return None
 
     result = ExecutionResult.from_receipt(str(stored))
+
+    # The same typed contract the first execution was held to, applied to the
+    # repeat before its outcome is returned (the check PR #18 added). The
+    # fingerprint alone decides identity, and that is enough once it keeps types;
+    # this is the second layer, and it is the one that does not depend on the
+    # digest being right. It is validated against the schema of the rule the
+    # receipt names, because that is the rule whose outcome is about to be
+    # returned — not the rule this command would resolve to now.
+    contract = RULE_CONTRACTS.get(result.rule_id)
+    if contract is None:
+        raise RuleNotExecutable(
+            f"the receipt for {command.idempotency_key!r} names {result.rule_id}, whose route is"
+            " closed in this build, so its outcome has no contract to be checked against: "
+            + CLOSED_RULES.get(result.rule_id, "no contract declared")
+        )
+    contract.schema.validate(command.payload, rule_id=result.rule_id)
+
     expected = command_fingerprint(command)
     stored_version = result.fingerprint.split(":", 1)[0] if ":" in result.fingerprint else ""
 
@@ -1383,7 +1400,11 @@ def _replay(cursor: psycopg.Cursor, command: TriggerCommand) -> ExecutionResult 
             f"idempotency key {command.idempotency_key!r} has a receipt carrying {carries},"
             f" and this build computes fingerprint version {FINGERPRINT_VERSION}: the two are"
             " different functions, so the stored outcome is not replayed and nothing is"
-            " written. The receipt is append-only and stays; a repeat needs a new key"
+            " written. The command may already have been executed — read the stored"
+            " outcome of this key in `command_receipt.outcome_ref` and establish what it"
+            " did before doing anything further. Reissuing the same command under another"
+            " idempotency key would execute it a second time, so it is not the remedy:"
+            " the deduplication is the protection being refused, not the obstacle"
         )
 
     if result.fingerprint != expected:
