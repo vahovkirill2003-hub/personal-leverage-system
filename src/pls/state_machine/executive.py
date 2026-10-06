@@ -763,10 +763,10 @@ def _confirmation_present_when_the_ground_is_kirill(
     """Кирилл's own decision needs Кирилл's own confirmation.
 
     `03 v2.2` §7 requires it "только если зависит от выбора Кирилла" and §10.1
-    requires it outright for a suspended preparation. Both reduce to the same
-    check, and it is a check: the event must exist, belong to this case and have
-    been raised by the user — an id that points at nothing, or at another case's
-    event, is not a confirmation.
+    requires it outright for a suspended preparation. A user event proves who
+    acted and which case it concerned, but not what was confirmed. The same
+    distinction closes R78. Until TB-09 can bind a consumed decision intent to
+    this dismissal, every variant requiring confirmation remains fail-closed.
     """
     ground = command.payload.get("ground")
     confirmation = command.payload.get("user_confirmation_event_id")
@@ -790,7 +790,10 @@ def _confirmation_present_when_the_ground_is_kirill(
         return False, "the confirmation event belongs to another case"
     if actor_type != "user":
         return False, f"the confirmation was raised by {actor_type}, not by Кирилл"
-    return True, "an explicit user confirmation of this case is recorded"
+    return False, (
+        "the user event does not bind confirmation to this dismissal;"
+        " a consumed decision_intent and subject-bound consent are required (TB-09)"
+    )
 
 
 def _slot_is_free_for_a_new_case(
@@ -1270,6 +1273,13 @@ def _replay(cursor: psycopg.Cursor, command: TriggerCommand) -> ExecutionResult 
         return None
 
     result = ExecutionResult.from_receipt(str(stored))
+    contract = RULE_CONTRACTS.get(result.rule_id)
+    if contract is None:
+        raise RuleNotExecutable(f"{result.rule_id}: replay has no typed command contract")
+    # The fingerprint stringifies payload values for historical receipts.
+    # Validate first: otherwise integer 123 can replay a string "123", bypassing
+    # the typed schema. Keep the digest format so valid receipts still replay.
+    contract.schema.validate(command.payload, rule_id=result.rule_id)
     expected = command_fingerprint(command)
     if result.fingerprint and result.fingerprint != expected:
         raise CommandRejected(

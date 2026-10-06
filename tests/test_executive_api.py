@@ -856,7 +856,7 @@ def test_a_confirmation_from_another_case_is_not_a_confirmation(db: psycopg.Conn
 def test_a_suspended_preparation_is_dismissed_only_with_a_real_confirmation(
     db: psycopg.Connection,
 ) -> None:
-    """R69 (`03 v2.2` §10.1) requires the confirmation outright, and it is checked."""
+    """R69 requires subject-bound consent; an event alone is never sufficient."""
     case_id = seed_case(db)
     with db.cursor() as cursor:
         cursor.execute(
@@ -876,6 +876,10 @@ def test_a_suspended_preparation_is_dismissed_only_with_a_real_confirmation(
         )
     db.commit()
 
+    slot_count = count(
+        db, "SELECT count(*) FROM active_experiment_slot WHERE case_id = %s", (case_id,)
+    )
+
     with pytest.raises(PreconditionFailed):
         execute_trigger(
             db,
@@ -889,20 +893,113 @@ def test_a_suspended_preparation_is_dismissed_only_with_a_real_confirmation(
             ),
         )
 
-    result = execute_trigger(
-        db,
-        TriggerCommand(
-            trigger_id="PRE_EXPERIMENT_DISMISSED",
-            actor_type="user",
-            idempotency_key="g5",
-            case_id=case_id,
-            expected_case_version=1,
-            payload=dismissal_payload(
-                ground="USER_STOPPED_PREPARATION", user_confirmation_event_id=confirmation
+    with pytest.raises(PreconditionFailed, match="TB-09"):
+        execute_trigger(
+            db,
+            TriggerCommand(
+                trigger_id="PRE_EXPERIMENT_DISMISSED",
+                actor_type="user",
+                idempotency_key="g5",
+                case_id=case_id,
+                expected_case_version=1,
+                payload=dismissal_payload(
+                    ground="USER_STOPPED_PREPARATION", user_confirmation_event_id=confirmation
+                ),
             ),
-        ),
+        )
+    assert (
+        count(db, "SELECT count(*) FROM pre_experiment_dismissal WHERE case_id = %s", (case_id,))
+        == 0
     )
-    assert result.rule_id == "R69"
+    assert count(db, "SELECT count(*) FROM command_receipt WHERE case_id = %s", (case_id,)) == 0
+    assert (
+        count(db, "SELECT count(*) FROM active_experiment_slot WHERE case_id = %s", (case_id,))
+        == slot_count
+    )
+
+
+@pytest.mark.parametrize(
+    "suspended,ground",
+    [
+        (False, "USER_STOPPED_PREPARATION"),
+        (True, "USER_STOPPED_PREPARATION"),
+        (True, "OUT_OF_DOMAIN"),
+    ],
+)
+@pytest.mark.parametrize(
+    "event_type", ["USER_DEFERRED", "CASE_SUBMITTED", "PRE_EXPERIMENT_DISMISSED"]
+)
+def test_a_user_event_cannot_authorise_a_dismissal(
+    db: psycopg.Connection, suspended: bool, ground: str, event_type: str
+) -> None:
+    case_id = seed_case(db)
+    if suspended:
+        db.execute(
+            "INSERT INTO event (id, case_id, type, actor_type, occurred_at)"
+            " VALUES (%s, %s, 'PREPARATION_LIMIT_REACHED', 'system', now())",
+            (uuid7(), case_id),
+        )
+    confirmation = uuid7()
+    db.execute(
+        "INSERT INTO event (id, case_id, type, actor_type, occurred_at)"
+        " VALUES (%s, %s, %s, 'user', now())",
+        (confirmation, case_id, event_type),
+    )
+    db.commit()
+
+    def snapshot():
+        return (
+            db.execute("SELECT * FROM case_record WHERE id = %s", (case_id,)).fetchone(),
+            tuple(
+                count(db, f"SELECT count(*) FROM {table} WHERE case_id = %s", (case_id,))
+                for table in (
+                    "event",
+                    "state_transition",
+                    "pre_experiment_dismissal",
+                    "command_receipt",
+                    "active_experiment_slot",
+                )
+            ),
+        )
+
+    before = snapshot()
+    with pytest.raises(PreconditionFailed, match="TB-09"):
+        execute_trigger(
+            db,
+            TriggerCommand(
+                "PRE_EXPERIMENT_DISMISSED",
+                "system",
+                f"synthetic-unrelated-{uuid7()}",
+                case_id=case_id,
+                expected_case_version=1,
+                payload=dismissal_payload(ground=ground, user_confirmation_event_id=confirmation),
+            ),
+        )
+    assert snapshot() == before
+
+
+def test_a_numeric_payload_cannot_replay_as_a_string(db: psycopg.Connection) -> None:
+    case_id = seed_case(db)
+    original = TriggerCommand(
+        "PRE_EXPERIMENT_DISMISSED",
+        "system",
+        f"synthetic-numeric-replay-{uuid7()}",
+        case_id=case_id,
+        expected_case_version=1,
+        payload=dismissal_payload(actual_system_time_sec=42),
+    )
+    first = execute_trigger(db, original)
+    with pytest.raises(CommandRejected, match="actual_system_time_sec must be"):
+        execute_trigger(
+            db, replace(original, payload=dismissal_payload(actual_system_time_sec="42"))
+        )
+    again = execute_trigger(db, original)
+    assert again == replace(first, replayed=True)
+    assert count(db, "SELECT count(*) FROM command_receipt WHERE case_id = %s", (case_id,)) == 1
+    assert (
+        count(db, "SELECT count(*) FROM pre_experiment_dismissal WHERE case_id = %s", (case_id,))
+        == 1
+    )
 
 
 def test_an_expense_blocks_the_dismissal(db: psycopg.Connection) -> None:
