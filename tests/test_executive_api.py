@@ -1900,27 +1900,35 @@ def test_the_single_user_scope_is_enforced_by_the_database(db: psycopg.Connectio
 
 
 @pytest.mark.parametrize("state", ["INTAKE", "CLARIFICATION", "FACT_UNKNOWN_MAPPING"])
-def test_a_lost_relevance_is_refused_because_its_dependence_cannot_be_classified(
-    db: psycopg.Connection, state: str
+@pytest.mark.parametrize(
+    "ground",
+    ["RELEVANCE_LOST", "OUT_OF_DOMAIN", "NO_CONCRETE_CURRENT_DECISION"],
+)
+def test_the_relevance_route_is_closed_whatever_ground_the_payload_names(
+    db: psycopg.Connection, state: str, ground: str
 ) -> None:
     """The defect this closes, measured end to end through `execute_trigger`.
 
-    Until this fix, R63 ran here and wrote the dismissal with **no confirmation
-    of any kind** — preparation was active, so the confirmation check asked
-    nothing, and `G27` accepted the ground because the trigger is named
-    `RELEVANCE_LOST`. So an entry closed on the strength of a trigger
+    Two rounds of it. First, R63 ran here and wrote the dismissal with **no
+    confirmation of any kind**: preparation was active, so the confirmation
+    check asked nothing, and `G27` accepted the ground because the trigger is
+    named `RELEVANCE_LOST` — an entry closed on the strength of a trigger
     identifier, while `03 v2.2` §9 строка 15 requires Кирилл's confirmation
-    «если зависит от решения Кирилла» — and nothing stored says whether it does.
+    «если зависит от решения Кирилла» and nothing stored says whether it does.
 
-    Neither answer may be improvised: running it closes an entry on his own
-    say-so unconfirmed, and demanding a confirmation invents a requirement `03`
-    makes conditional. So the branch refuses, names the dependency, and writes
-    nothing — not the dismissal, not the event, not a receipt a repeat could
-    replay, and the case is left as it was.
+    Then refusing by the payload's `ground` alone left the route open to a
+    substitution: the same trigger with `OUT_OF_DOMAIN` resolved to R63 again,
+    skipped the refusal, and wrote an event of type `RELEVANCE_LOST` — a
+    recorded relevance loss — under a ground that is not one. A field of the
+    command must not decide whether a rule's own route is open, so R63 is
+    closed as a rule and the refusal holds for every ground.
+
+    Nothing may be written on any of the nine paths: no dismissal, no event
+    beyond the one the fixture seeded, and no receipt a repeat could replay.
     """
     case_id = seed_case(db, state=state)
     before = case_snapshot(db, case_id)
-    key = f"rel-{state}"
+    key = f"rel-{state}-{ground}"
 
     with pytest.raises(RuleNotExecutable) as raised:
         execute_trigger(
@@ -1931,10 +1939,11 @@ def test_a_lost_relevance_is_refused_because_its_dependence_cannot_be_classified
                 idempotency_key=key,
                 case_id=case_id,
                 expected_case_version=1,
-                payload=dismissal_payload(ground="RELEVANCE_LOST"),
+                payload=dismissal_payload(ground=ground),
             ),
         )
     complaint = str(raised.value)
+    assert "R63" in complaint
     assert "§9 строка 15" in complaint
     assert "provenance" in complaint and "actor_type" in complaint
 
@@ -1944,6 +1953,58 @@ def test_a_lost_relevance_is_refused_because_its_dependence_cannot_be_classified
     )
     assert count(db, "SELECT count(*) FROM event WHERE case_id = %s", (case_id,)) == 1
     assert count(db, "SELECT count(*) FROM command_receipt WHERE idempotency_key = %s", (key,)) == 0
+    assert case_snapshot(db, case_id) == before
+
+
+@pytest.mark.parametrize(
+    "state,expected_rule",
+    [("INTAKE", "R03"), ("CLARIFICATION", "R05"), ("FACT_UNKNOWN_MAPPING", "R07")],
+)
+@pytest.mark.parametrize(
+    "ground",
+    ["OUT_OF_DOMAIN", "NO_CONCRETE_CURRENT_DECISION", "CLARIFICATION_CANNOT_MAKE_IT_ADMISSIBLE"],
+)
+def test_an_ordinary_dismissal_on_an_objective_ground_still_runs(
+    db: psycopg.Connection, state: str, expected_rule: str, ground: str
+) -> None:
+    """Closing the relevance route must not close the route beside it.
+
+    `03 v2.2` §7 строки 3, 5, 7 need no confirmation on a ground that does not
+    depend on Кирилл's choice, and those three grounds do not: scope and
+    admissibility are read from the entry, not from his preference. All nine
+    combinations commit the non-transition bundle — the row with the rule the
+    resolver chose, the slot released, the case itself untouched.
+    """
+    case_id = seed_case(db, state=state)
+    before = case_snapshot(db, case_id)
+
+    result = execute_trigger(
+        db,
+        TriggerCommand(
+            trigger_id="PRE_EXPERIMENT_DISMISSED",
+            actor_type="user",
+            idempotency_key=f"obj-{state}-{ground}",
+            case_id=case_id,
+            expected_case_version=1,
+            payload=dismissal_payload(ground=ground),
+        ),
+    )
+
+    assert result.rule_id == expected_rule
+    assert result.outcome_kind is OutcomeKind.ADMINISTRATIVE_DISPOSITION
+    assert result.transition_id is None
+    with db.cursor() as cursor:
+        cursor.execute(
+            "SELECT applied_rule, reason, stage, disposition FROM pre_experiment_dismissal"
+            " WHERE case_id = %s",
+            (case_id,),
+        )
+        assert cursor.fetchone() == (
+            expected_rule,
+            dismissal_payload()["reason"],
+            state,
+            "PRE_EXPERIMENT_DISMISSED",
+        )
     assert case_snapshot(db, case_id) == before
 
 

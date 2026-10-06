@@ -882,11 +882,13 @@ def _confirmation_present_when_the_ground_is_kirill(
     suspended = context.preparation_suspended
 
     # A lost relevance is the third branch, and it is the one that cannot even
-    # be *classified* here, let alone verified. Refused before the two that can.
+    # be *classified* here, let alone verified. R63 — the rule of §9 строка 15 —
+    # is closed outright, so this guards the other way in: a dismissal under
+    # R03/R05/R07 that *cites* an earlier loss as its ground.
     if ground == GROUND_OF_UNDETERMINED_DEPENDENCE:
         raise RuleNotExecutable(
-            "a dismissal on the ground of a lost relevance (`03 v2.2` §9 строки 6, 15)"
-            f" cannot be classified here. {RELEVANCE_DEPENDENCE_UNDETERMINED}"
+            "a dismissal citing a lost relevance (`03 v2.2` §9 строки 6, 15) cannot be"
+            f" classified here. {RELEVANCE_DEPENDENCE_UNDETERMINED}"
         )
 
     if ground != GROUND_REQUIRING_CONFIRMATION and not suspended:
@@ -962,6 +964,19 @@ CLOSED_RULE_REASONS: dict[str, str] = {
         " decision; the authorisation side is already decidable"
         " (`expense_authority`)"
     ),
+    "R63": (
+        "`03 v2.2` §9 строка 15 is the row for a relevance lost before Planning,"
+        " and it requires the confirmation of Кирилл «если зависит от решения"
+        " Кирилла». Whether it does cannot be decided here, so the rule is"
+        " closed **as a rule** rather than per payload: the ground is a field of"
+        " the command, and refusing by that field alone let a command name"
+        " another ground and keep the route of this one — the trigger is"
+        " `RELEVANCE_LOST`, so the event written would still record a relevance"
+        " loss. An ordinary dismissal on an objective ground has its own rules"
+        " and its own trigger (R03, R05, R07 on `PRE_EXPERIMENT_DISMISSED`) and"
+        " is unaffected. "
+    )
+    + RELEVANCE_DEPENDENCE_UNDETERMINED,
     "R69": (
         "`03 v2.2` §10.1 строка 6 qualifies the row as a dismissal of a"
         " *suspended* preparation, where the confirmation of Кирилл is required"
@@ -1351,7 +1366,6 @@ RULE_CONTRACTS: dict[str, RuleContract] = {
     "R03": _DISMISSAL_CONTRACT,
     "R05": _DISMISSAL_CONTRACT,
     "R07": _DISMISSAL_CONTRACT,
-    "R63": _DISMISSAL_CONTRACT,
     "R77": RuleContract(
         schema=LATE_EVIDENCE_SCHEMA,
         preconditions=(),
