@@ -30,7 +30,7 @@ from pls.state_machine import (
     DiagnosticHoldActive,
     TransitionCommand,
     VersionConflict,
-    apply_transition,
+    _apply_transition,
     load_case_facts,
 )
 from pls.state_machine.hold import (
@@ -325,7 +325,7 @@ def test_a_hold_blocks_transitions_and_the_exit_releases_them(
         to_state="EVIDENCE_COLLECTION",
     )
     with pytest.raises(DiagnosticHoldActive):
-        apply_transition(db, blocked)
+        _apply_transition(db, blocked)
 
     register_defect(
         db,
@@ -336,7 +336,7 @@ def test_a_hold_blocks_transitions_and_the_exit_releases_them(
         rationale="synthetic",
     )
     exit_diagnostic_hold(db, case_id, resolution="synthetic resolution")
-    outcome = apply_transition(db, blocked)
+    outcome = _apply_transition(db, blocked)
     assert outcome.case_version_after == SEEDED_VERSION + 1
 
 

@@ -248,11 +248,19 @@ def load_case_facts(cursor: psycopg.Cursor, case_id: UUID, *, lock: bool = True)
     return CaseFacts(*row)
 
 
-def apply_transition(
+def _apply_transition(
     connection: psycopg.Connection,
     command: TransitionCommand,
 ) -> TransitionOutcome:
     """Execute the transactional transition protocol of `17` §3.
+
+    **Private.** `17 v0.4` §3.1 makes the low-level commit non-public for every
+    class of command: it accepts a target state and a guard list, which is
+    exactly what no caller may supply. The public entry point is
+    `pls.state_machine.executive.execute_trigger`, which computes both from the
+    resolved rule. This function stays for the transition protocol itself and
+    for the tests that exercise it (TB-05); nothing outside this module may
+    reach it, which the `SM-APP-01` guardrail checks.
 
     The steps run in the specified order inside a single transaction: lock the
     case row, check the expected version, check terminal lock and diagnostic
