@@ -18,6 +18,7 @@ from __future__ import annotations
 import json
 import os
 from datetime import timedelta
+from decimal import Decimal
 from uuid import UUID
 
 import psycopg
@@ -409,3 +410,64 @@ def test_a_linked_case_intent_without_a_revision_is_refused_at_issue(
     assert "needs the revision it is shown against" in complaint
     assert "§3.5.1" in complaint
     assert count(db, "SELECT count(*) FROM decision_intent WHERE case_id = %s", (case_id,)) == 0
+
+
+def test_an_expense_intent_without_its_terms_is_refused(db: psycopg.Connection) -> None:
+    """`14 v0.5` §3 CHECK, refused before the INSERT so the caller sees why.
+
+    `G10_EXPENSE_AUTHORIZED` wants the amount, the purpose and the risk
+    confirmed individually (`03 v2.3` §5). An intent that names no amount asks
+    "do you agree?" about nothing, and a 'yes' to it would still have produced
+    a consent a grant could rest on.
+    """
+    case_id, revision_id, content_hash = seed_case(db, revision=True)
+    with pytest.raises(DecisionIntentRejected, match="an expense intent carries the amount"):
+        issue_decision_intent(
+            db,
+            case_id=case_id,
+            kind="expense",
+            subject_refs={},
+            shown_risks_ref="synthetic://shown/1",
+            allowed_responses=["APPROVE"],
+            idempotency_key=f"idem-{uuid7()}",
+            revision_id=revision_id,
+            content_hash=content_hash,
+            currency="RUB",
+            purpose="синтетическая цель",
+        )
+    db.rollback()
+    assert _intent_count(db, case_id) == 0
+
+
+def test_money_cannot_be_attached_to_a_kind_that_has_none(db: psycopg.Connection) -> None:
+    """`17 v0.6` §4: a non-money consent «никогда не содержит денежного поля».
+
+    The implication runs both ways, and this is the direction the database
+    cannot catch: its CHECK only forces the fields to be present for
+    `kind='expense'`, so money on an `action` intent would be stored and read
+    later by `GrantAuthority` as terms that were confirmed.
+    """
+    case_id, revision_id, content_hash = seed_case(db, revision=True)
+    with pytest.raises(DecisionIntentRejected, match="carries no money field"):
+        issue_decision_intent(
+            db,
+            case_id=case_id,
+            kind="action",
+            subject_refs={},
+            shown_risks_ref="synthetic://shown/1",
+            allowed_responses=["APPROVE"],
+            idempotency_key=f"idem-{uuid7()}",
+            revision_id=revision_id,
+            content_hash=content_hash,
+            amount=Decimal("10.00"),
+            currency="RUB",
+            purpose="синтетическая цель",
+        )
+    db.rollback()
+    assert _intent_count(db, case_id) == 0
+
+
+def _intent_count(db: psycopg.Connection, case_id: UUID) -> int:
+    return db.execute(  # type: ignore[index]
+        "SELECT count(*) FROM decision_intent WHERE case_id = %s", (case_id,)
+    ).fetchone()[0]

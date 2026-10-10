@@ -26,10 +26,11 @@ What the domain half owes, and what is therefore here:
   (`19` §1.3), and a stale revision supersedes the intent instead of consuming
   it — architecture §8.4, row 2.
 
-What is **not** here, and why: authority grants and expense requests
-(`GrantAuthority` / `RequestExpense`) need the expense and action registers,
-and batch consents for the free actions of `PLS-023` need the package records.
-Both are the rest of TB-09 and follow this module, not precede it.
+Authority grants and expense requests (`GrantAuthority` / `RequestExpense`)
+build on this module and live in `authority.py`; the workload ledger of
+`PLS-008` is in `workload.py`. Batch consents for the pre-listed free actions
+of `PLS-023` are still absent — they need a package record no accepted schema
+carries.
 """
 
 from __future__ import annotations
@@ -39,6 +40,7 @@ import json
 import secrets
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from decimal import Decimal
 from uuid import UUID
 
 import psycopg
@@ -147,6 +149,9 @@ def issue_decision_intent(
     ttl: timedelta = timedelta(hours=24),
     revision_id: UUID | None = None,
     content_hash: str | None = None,
+    amount: Decimal | None = None,
+    currency: str | None = None,
+    purpose: str | None = None,
 ) -> IssuedIntent:
     """Issue one intent for one decision moment, and return its token once.
 
@@ -200,6 +205,26 @@ def issue_decision_intent(
             " kind, and hashing an undefined subject would invent it"
         )
 
+    # `14 v0.5` §3 carries this as a CHECK on `decision_intent`; refusing here
+    # keeps the two halves of one question together. `kind='expense'` is the
+    # only kind with a money field, and `17 v0.6` §4 says why the implication
+    # runs both ways: a consent that is not about money «никогда не содержит
+    # денежного поля», so money on another kind would make `GrantAuthority`
+    # read a confirmation of terms nobody was asked about.
+    money = (amount, currency, purpose)
+    if kind == "expense":
+        if any(part is None for part in money):
+            raise DecisionIntentRejected(
+                "an expense intent carries the amount, the currency and the purpose:"
+                " `03 v2.3` §5 has `G10_EXPENSE_AUTHORIZED` confirm those terms"
+                " individually, and an unstated term is not confirmed by answering 'yes'"
+            )
+    elif any(part is not None for part in money):
+        raise DecisionIntentRejected(
+            f"kind {kind!r} carries no money field (`17 v0.6` §4), so amount, currency"
+            " and purpose cannot be set on it"
+        )
+
     intent_id = uuid7()
     token = secrets.token_urlsafe(_TOKEN_BYTES)
     with connection.transaction():
@@ -209,9 +234,9 @@ def issue_decision_intent(
                 INSERT INTO decision_intent
                   (id, token_hash, idempotency_key, case_id, revision_id, content_hash,
                    subject_hash, kind, subject_refs, shown_risks_ref, allowed_responses,
-                   expires_at, nonce)
+                   amount, currency, purpose, expires_at, nonce)
                 VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s, %s::jsonb,
-                        now() + %s, %s)
+                        %s, %s, %s, now() + %s, %s)
                 RETURNING expires_at
                 """,
                 (
@@ -226,6 +251,9 @@ def issue_decision_intent(
                     _json(subject_refs),
                     shown_risks_ref,
                     _json(allowed_responses),
+                    amount,
+                    currency,
+                    purpose,
                     ttl,
                     secrets.token_hex(16),
                 ),
