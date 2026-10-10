@@ -14,8 +14,8 @@ def main() -> None:
     config.output_buffer = output
     command.upgrade(config, "head", sql=True)
     sql = output.getvalue()
-    if "0007_monitor_hold_notification" not in sql:
-        raise SystemExit("migration dry-run did not reach the TB-11 head")
+    if "0008_pls_083_subject_of_consent" not in sql:
+        raise SystemExit("migration dry-run did not reach the PLS-083 head")
 
 
 if __name__ == "__main__":
