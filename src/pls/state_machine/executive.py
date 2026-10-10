@@ -166,6 +166,58 @@ class TriggerCommand:
             )
 
 
+#: The version of the fingerprint algorithm a receipt was written under. It is
+#: part of the stored string, not an assumption: a receipt written by an earlier
+#: build carries a different algorithm, and a comparison that ignored that would
+#: be comparing two different functions.
+FINGERPRINT_VERSION = "2"
+
+
+class FingerprintNotRepresentable(CommandRejected):
+    """A payload value the fingerprint cannot represent without losing it.
+
+    Rendering such a value with `str` is exactly the defect this type exists to
+    prevent: it would make distinct commands share a fingerprint. The command is
+    refused before anything is read.
+    """
+
+
+def _fingerprint_value(value: object) -> object:
+    """A representation that keeps the type, not just the text.
+
+    `42` and `"42"` are different commands: the schema accepts one and rejects
+    the other, so a fingerprint that renders both as `42` lets the rejected one
+    replay the accepted one's outcome. Every value is therefore tagged with its
+    type, and a type that has no tag is refused rather than stringified.
+    """
+    # bool before int: `True` is an `int` in Python, and `1` is not `True` here.
+    if value is None:
+        return ["none", ""]
+    if isinstance(value, bool):
+        return ["bool", "true" if value else "false"]
+    if isinstance(value, int):
+        return ["int", str(value)]
+    if isinstance(value, float):
+        return ["float", repr(value)]
+    if isinstance(value, str):
+        return ["str", value]
+    if isinstance(value, UUID):
+        return ["uuid", str(value)]
+    if isinstance(value, datetime):
+        return ["datetime", value.isoformat()]
+    if isinstance(value, Mapping):
+        return [
+            "map",
+            {str(name): _fingerprint_value(item) for name, item in sorted(value.items())},
+        ]
+    if isinstance(value, (list, tuple)):
+        return ["list", [_fingerprint_value(item) for item in value]]
+    raise FingerprintNotRepresentable(
+        f"the fingerprint has no representation for a payload value of type"
+        f" {type(value).__name__}; `str` would make distinct commands identical"
+    )
+
+
 def command_fingerprint(command: TriggerCommand) -> str:
     """A digest of everything that makes this command *this* command.
 
@@ -177,16 +229,22 @@ def command_fingerprint(command: TriggerCommand) -> str:
     Only the fields that decide what gets written are included. `actor_id` is
     not: who relayed the command does not change what it does, and a retry from
     another session must still be recognised as the same command.
+
+    The digest is prefixed by the algorithm version, so a stored fingerprint
+    says which function produced it instead of being assumed to be this one.
     """
     material = {
         "trigger_id": command.trigger_id,
         "case_id": None if command.case_id is None else str(command.case_id),
         "expected_case_version": command.expected_case_version,
         "actor_type": command.actor_type,
-        "payload": {name: str(value) for name, value in sorted(command.payload.items())},
+        "payload": {
+            name: _fingerprint_value(value) for name, value in sorted(command.payload.items())
+        },
     }
     canonical = json.dumps(material, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    return f"{FINGERPRINT_VERSION}:{digest}"
 
 
 @dataclass(frozen=True)
@@ -754,43 +812,98 @@ def _no_action_expense_or_obligation(
     return True, "no action, expense, grant or consent exists for this case"
 
 
+#: Why the confirmation-dependent branch of the dismissal is closed. Named in
+#: one place because the precondition and the closure of R69 refuse for the same
+#: reason, and the reason is a specification gap rather than missing code.
+CONFIRMATION_DEPENDENCY = (
+    "`03 v2.2` §6 requires the administrative record to carry Кирилл's"
+    " confirmation when the closure depends on his choice, and §10.1 requires it"
+    " outright once preparation is suspended. In the accepted model a"
+    " confirmation is a `consent` created by consuming a `decision_intent`"
+    " (`17 v0.5` §4), not a user event of the right shape. Two things are"
+    " missing. The mechanism: issuing and CAS-consuming the intent belongs to"
+    " TB-09 (`ConsumeDecisionIntent`, §1.2 registry). The subject: the closed"
+    " `kind` enum of `decision_intent` (`14 v0.5` §3.5) has no value for an"
+    " administrative dismissal of preparation, `pre_experiment_dismissal`"
+    " carries `user_confirmation_event_id` and no `consent_id`, and no accepted"
+    " section says which event type or which consent constitutes this"
+    " confirmation — the same shape of gap `PLS-083` closed for"
+    " `kind='linked_case'`. Checking only that an event belongs to this case and"
+    " was raised by the user accepts any user event of the case, including"
+    " `CASE_SUBMITTED` or `USER_DEFERRED`, as consent to stop the preparation"
+)
+
+
+#: The ground on which `03` makes the confirmement conditional on something this
+#: layer cannot read: whether the outcome depends on Кирилл's own decision.
+GROUND_OF_UNDETERMINED_DEPENDENCE = "RELEVANCE_LOST"
+
+#: Why a dismissal on a lost relevance refuses rather than running or asking.
+RELEVANCE_DEPENDENCE_UNDETERMINED = (
+    "`03 v2.2` §9 строка 15 (R63) and строка 6 (R54) both require the"
+    " confirmation of Кирилл «если зависит от решения Кирилла», and neither `03`"
+    " nor `14 v0.5` nor `17 v0.5` says when a lost relevance depends on his"
+    " decision and when it does not. The two cases are real and opposite: an"
+    " external deadline that has passed is a fact about the world, while his own"
+    " statement that the matter no longer interests him is his decision wearing"
+    " the form of a fact. Nothing stored distinguishes them — the record of the"
+    " loss carries no provenance of the fact, and `actor_type` names who wrote"
+    " the row, not where the fact came from, so a document he uploaded and a"
+    " note he typed look alike. Until a criterion is accepted and a"
+    " discriminator is stored, a dismissal on this ground is refused: running it"
+    " would close an entry on his own say-so with no confirmation at all, and"
+    " demanding a confirmation would invent a requirement `03` makes"
+    " conditional. The classification is a product decision, not this layer's"
+)
+
+
 def _confirmation_present_when_the_ground_is_kirill(
     cursor: psycopg.Cursor,
     facts: CaseFacts,
     context: ResolutionContext,
     command: TriggerCommand,
 ) -> GuardVerdict:
-    """Кирилл's own decision needs Кирилл's own confirmation.
+    """Кирилл's own decision needs Кирилл's own confirmation — and this cannot
+    verify one yet, so it refuses.
 
-    `03 v2.2` §7 requires it "только если зависит от выбора Кирилла" and §10.1
-    requires it outright for a suspended preparation. Both reduce to the same
-    check, and it is a check: the event must exist, belong to this case and have
-    been raised by the user — an id that points at nothing, or at another case's
-    event, is not a confirmation.
+    The earlier version of this check read the confirmation event's `case_id`
+    and `actor_type` and nothing else. Belonging to the user and to the case
+    says **who** acted and **on which case**, never **what he agreed to**: any
+    user event of the same case passed. The fix is not a tighter read of the
+    same row — the accepted model does not put this confirmation in a row of
+    `event` at all, and inventing which event or which consent would stand for
+    it is not this layer's to decide. The branch therefore stays closed, with
+    the dependency named.
+
+    The branch that does not depend on his choice is untouched and still runs:
+    the refusal is the confirmation-dependent one, not the dismissal.
     """
     ground = command.payload.get("ground")
-    confirmation = command.payload.get("user_confirmation_event_id")
     suspended = context.preparation_suspended
-    required = ground == GROUND_REQUIRING_CONFIRMATION or suspended
 
-    if not required:
+    # A lost relevance is the third branch, and it is the one that cannot even
+    # be *classified* here, let alone verified. R63 — the rule of §9 строка 15 —
+    # is closed outright, so this guards the other way in: a dismissal under
+    # R03/R05/R07 that *cites* an earlier loss as its ground.
+    if ground == GROUND_OF_UNDETERMINED_DEPENDENCE:
+        raise RuleNotExecutable(
+            "a dismissal citing a lost relevance (`03 v2.2` §9 строки 6, 15) cannot be"
+            f" classified here. {RELEVANCE_DEPENDENCE_UNDETERMINED}"
+        )
+
+    if ground != GROUND_REQUIRING_CONFIRMATION and not suspended:
         return True, "the outcome does not depend on Кирилл's choice"
-    if confirmation is None:
-        return False, "this dismissal depends on Кирилл's choice and carries no confirmation"
-
-    cursor.execute(
-        "SELECT case_id, actor_type FROM event WHERE id = %s",
-        (confirmation,),
+    raise RuleNotExecutable(
+        f"{resolution_ground(ground, suspended)} depends on Кирилл's confirmation,"
+        f" and no confirmation can be verified here. {CONFIRMATION_DEPENDENCY}"
     )
-    row = cursor.fetchone()
-    if row is None:
-        return False, "the confirmation event does not exist"
-    event_case, actor_type = row
-    if event_case != facts.case_id:
-        return False, "the confirmation event belongs to another case"
-    if actor_type != "user":
-        return False, f"the confirmation was raised by {actor_type}, not by Кирилл"
-    return True, "an explicit user confirmation of this case is recorded"
+
+
+def resolution_ground(ground: object, suspended: bool) -> str:
+    """Which of the two §7/§10.1 branches is being refused, in its own words."""
+    if suspended:
+        return "a dismissal of a suspended preparation (`03 v2.2` §10.1)"
+    return f"a dismissal on the ground {ground!r} (`03 v2.2` §7)"
 
 
 def _slot_is_free_for_a_new_case(
@@ -851,6 +964,62 @@ CLOSED_RULE_REASONS: dict[str, str] = {
         " decision; the authorisation side is already decidable"
         " (`expense_authority`)"
     ),
+    "R53": (
+        "`03 v2.3` §9 строка 5 (`PLS-085`) развела этот вход и перенесла в него"
+        " требования обеих прежних строк, но исполнимым правило от этого не стало."
+        " Отсутствует весь контракт: оба guard-условия — «freshness check выявил"
+        " изменение» и «изменение входит в раздел 15» — названы в `03` прозой и"
+        " `G`-идентификатора не имеют, поэтому должны стать проверками контракта по"
+        " авторитетным записям; из четырёх обязательных записей канонического"
+        " источника нет ни у одной, кроме самого изменения: аннулированные гейты —"
+        " записи Gate Engine (TB-08), аннулированные подтверждения — записи"
+        " Consent/Authority Engine (TB-09), затронутые действия — реестр внешних"
+        " действий доменных команд (TB-07); требование подтверждения новой версии"
+        " относится к последующей ревалидации и собственного механизма здесь не"
+        " имеет. Решение Кирилла от 8 октября 2026: «R53 не обязан ждать реализации"
+        " второго маршрута, но его открытие будет отдельным шагом после реализации и"
+        " проверки полного контракта». До этого шага маршрут закрыт"
+    ),
+    "R55": (
+        "`03 v2.3` §9 строка 7 (`PLS-085`) привела правило к multi-target, поэтому"
+        " целевое состояние обязано вычисляться по каноническим записям: предикат"
+        " «есть незарегистрированные доступные данные» (`03 v2.3` §9.1, `PLS-068`)"
+        " читает выполненные внешние действия и полученные внешние ответы без"
+        " зарегистрированного свидетельства и без раскрытого пробела. Авторитетных"
+        " фактов для него нет — они принадлежат TB-08, — а подтверждение «если"
+        " зависит от решения Кирилла» упирается в тот же неопределённый критерий"
+        " потери актуальности, что и ветка `RELEVANCE_LOST` административного"
+        " прекращения. Решение Кирилла от 8 октября 2026: «R55/R64 остаются"
+        " закрытыми до реализации авторитетного предиката и проверки требуемого"
+        " подтверждения»"
+    ),
+    "R64": (
+        "То же, что у R55, и по тому же решению Кирилла от 8 октября 2026: предикат"
+        " §9.1 требует авторитетных фактов TB-08, а требуемое подтверждение —"
+        " критерия зависимости исхода от решения Кирилла. `PLS-085` исключил"
+        " `PAUSED_USER` из описанного множества настоящей строки, поэтому с R55 она"
+        " больше не пересекается, но исполнимой от этого не стала"
+    ),
+    "R63": (
+        "`03 v2.2` §9 строка 15 is the row for a relevance lost before Planning,"
+        " and it requires the confirmation of Кирилл «если зависит от решения"
+        " Кирилла». Whether it does cannot be decided here, so the rule is"
+        " closed **as a rule** rather than per payload: the ground is a field of"
+        " the command, and refusing by that field alone let a command name"
+        " another ground and keep the route of this one — the trigger is"
+        " `RELEVANCE_LOST`, so the event written would still record a relevance"
+        " loss. An ordinary dismissal on an objective ground has its own rules"
+        " and its own trigger (R03, R05, R07 on `PRE_EXPERIMENT_DISMISSED`) and"
+        " is unaffected. "
+    )
+    + RELEVANCE_DEPENDENCE_UNDETERMINED,
+    "R69": (
+        "`03 v2.2` §10.1 строка 6 qualifies the row as a dismissal of a"
+        " *suspended* preparation, where the confirmation of Кирилл is required"
+        " outright — every execution of this rule is the confirmation-dependent"
+        " branch, so the rule is closed rather than half-run. "
+    )
+    + CONFIRMATION_DEPENDENCY,
     "R54": (
         "`03 v2.2` §9 строка 6 qualifies the row as a return to `INTAKE`,"
         " `CLARIFICATION` or `FACT_UNKNOWN_MAPPING` before Planning, so the rule"
@@ -863,15 +1032,18 @@ CLOSED_RULE_REASONS: dict[str, str] = {
         "`03 v2.2` §16.1 строка 2 requires the launch of the new case to be"
         " confirmed by Кирилл, and in the accepted model a confirmation is a"
         " `consent` created by consuming a `decision_intent` — `17 v0.4` §4,"
-        " `14 v0.4` §3.5 — not a user event of the right shape. `kind` already"
-        " admits 'linked_case', so the model names this decision; what is"
-        " missing is the mechanism that issues and CAS-consumes the intent"
-        " (TB-09, command `ConsumeDecisionIntent` of §1.2) and, for this kind,"
-        " any accepted definition of what binds the consent to *this* launch:"
-        " `subject_refs` content, the subject of `content_hash`, and"
-        " `consent.revision_id` (NOT NULL) for a case that does not exist yet"
-        " are unspecified. Checking only that an event belongs to the case and"
-        " was raised by the user accepts a consent given to another decision."
+        " `14 v0.4` §3.5 — not a user event of the right shape. The subject of that"
+        " consent is no longer open: `PLS-083` defines it — the twelve fields of"
+        " `subject_refs`, the `subject_hash` column and its canonicalisation"
+        " (`14 v0.5` §3.5.1), the eight-field command schema and the seven"
+        " pre-write checks (`17 v0.5` §3.6). What is missing is the"
+        " implementation and its verification: the migration that adds"
+        " `subject_hash`, `linked_case.consent_id` and `linked_case"
+        ".late_evidence_id`, and the mechanism that issues and CAS-consumes the"
+        " intent — both TB-09 by `PLS-083`, with R78 itself TB-07, in that"
+        " order. Until they exist nothing here can verify a consent, and"
+        " checking only that an event belongs to the case and was raised by the"
+        " user accepts a consent given to another decision."
         " The command must also name the particular `late_evidence` row it acts"
         " on and keep that reference in its outcome: the row's mere existence"
         " is not the response this launch is justified by"
@@ -1230,8 +1402,6 @@ RULE_CONTRACTS: dict[str, RuleContract] = {
     "R03": _DISMISSAL_CONTRACT,
     "R05": _DISMISSAL_CONTRACT,
     "R07": _DISMISSAL_CONTRACT,
-    "R63": _DISMISSAL_CONTRACT,
-    "R69": _DISMISSAL_CONTRACT,
     "R77": RuleContract(
         schema=LATE_EVIDENCE_SCHEMA,
         preconditions=(),
@@ -1270,11 +1440,57 @@ def _replay(cursor: psycopg.Cursor, command: TriggerCommand) -> ExecutionResult 
         return None
 
     result = ExecutionResult.from_receipt(str(stored))
+
+    # The same typed contract the first execution was held to, applied to the
+    # repeat before its outcome is returned (the check PR #18 added). The
+    # fingerprint alone decides identity, and that is enough once it keeps types;
+    # this is the second layer, and it is the one that does not depend on the
+    # digest being right. It is validated against the schema of the rule the
+    # receipt names, because that is the rule whose outcome is about to be
+    # returned — not the rule this command would resolve to now.
+    contract = RULE_CONTRACTS.get(result.rule_id)
+    if contract is None:
+        raise RuleNotExecutable(
+            f"the receipt for {command.idempotency_key!r} names {result.rule_id}, whose route is"
+            " closed in this build, so its outcome has no contract to be checked against: "
+            + CLOSED_RULES.get(result.rule_id, "no contract declared")
+        )
+    contract.schema.validate(command.payload, rule_id=result.rule_id)
+
     expected = command_fingerprint(command)
-    if result.fingerprint and result.fingerprint != expected:
+    stored_version = result.fingerprint.split(":", 1)[0] if ":" in result.fingerprint else ""
+
+    # Compatibility with receipts already stored, stated rather than assumed.
+    # A receipt written before the typed fingerprint carries either no
+    # fingerprint at all or an untagged digest of the old, type-blind function.
+    # Comparing this command's digest against it would compare two different
+    # functions, and answering the repeat without comparing anything is exactly
+    # the hole the version tag closes. Both cases are refused, with the cause
+    # named: nothing is written either way, so the refusal costs the caller the
+    # replay and never a second effect.
+    if stored_version != FINGERPRINT_VERSION:
+        carries = (
+            "no fingerprint at all"
+            if not result.fingerprint
+            else f"an untagged digest ({result.fingerprint[:8]}…)"
+            if not stored_version
+            else f"fingerprint version {stored_version}"
+        )
+        raise CommandRejected(
+            f"idempotency key {command.idempotency_key!r} has a receipt carrying {carries},"
+            f" and this build computes fingerprint version {FINGERPRINT_VERSION}: the two are"
+            " different functions, so the stored outcome is not replayed and nothing is"
+            " written. The command may already have been executed — read the stored"
+            " outcome of this key in `command_receipt.outcome_ref` and establish what it"
+            " did before doing anything further. Reissuing the same command under another"
+            " idempotency key would execute it a second time, so it is not the remedy:"
+            " the deduplication is the protection being refused, not the obstacle"
+        )
+
+    if result.fingerprint != expected:
         raise CommandRejected(
             f"idempotency key {command.idempotency_key!r} was used for a different command"
-            f" (stored {result.fingerprint[:12]}…, this one {expected[:12]}…)"
+            f" (stored {result.fingerprint[:14]}…, this one {expected[:14]}…)"
         )
     return result
 
