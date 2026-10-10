@@ -205,8 +205,14 @@ def test_every_rule_has_exactly_one_outcome_kind_in_the_stated_proportions() -> 
 
 def test_every_rule_names_its_row_in_03() -> None:
     """A catalogue entry that cannot be traced to a row is a rule of its own."""
+    # A row cites the baseline version that last changed it, so the catalogue
+    # carries two versions at once: `03 v2.3` for the four rows `PLS-085`
+    # rewrote, `03 v2.1` for every row untouched since. Both are traceable; a
+    # citation of neither would be a rule of the catalogue's own making.
+    changed_by_pls_085 = {"R39", "R53", "R55", "R64"}
     for rule in RULE_CATALOG:
-        assert rule.source.startswith("03 v2.1 §")
+        expected = "03 v2.3 §" if rule.id in changed_by_pls_085 else "03 v2.1 §"
+        assert rule.source.startswith(expected), f"{rule.id}: {rule.source}"
         assert rule.required_records, f"{rule.id} has no required records"
         assert rule.confirmation, f"{rule.id} has no confirmation column"
 
@@ -242,7 +248,9 @@ def test_command_coverage_is_77_of_77() -> None:
 def test_multi_target_rules_carry_a_routing_predicate() -> None:
     """`03 v2.1` §9.1: several admissible targets, one computed choice."""
     multi = [rule for rule in RULE_CATALOG if rule.multi_target]
-    assert {rule.id for rule in multi} == {"R38", "R40", "R52", "R64", "R68"}
+    # `R55` joined them with `PLS-085`: `03 v2.3` §9 строка 7 no longer closes
+    # the case directly, it routes by the same §9.1 predicate as `R64`.
+    assert {rule.id for rule in multi} == {"R38", "R40", "R52", "R55", "R64", "R68"}
     for rule in multi:
         assert rule.routing is not None
         assert rule.routing.predicate_phrase
@@ -592,23 +600,20 @@ def test_preparation_timers_stop_at_the_first_user_acceptance() -> None:
             resolve("REVALIDATION_REQUIRED", trigger_id, after_acceptance)
 
 
-def test_only_the_two_undecided_overlaps_are_ambiguous() -> None:
-    """Exhaustive: one rule or a refusal for every (state, trigger, context).
+def test_no_key_is_ambiguous_any_more() -> None:
+    """Exhaustive: one rule or none for every (state, trigger, context).
 
     Every combination of the authoritative flags, of the three return states and
     of the four `USER_ACCEPTANCE` mode values is checked against every state and
     every trigger of the registry. Nothing is sampled: determinism is a claim
     about all reachable contexts.
 
-    Two keys are ambiguous on purpose. `03` describes them twice and Кирилл has
-    not decided between the descriptions, so the resolver refuses; resolving them
-    in code would be a decision taken without being made. They are named here so
-    the exception stays finite and visible.
+    Until `PLS-085` two keys were ambiguous on purpose — `03` described them
+    twice and the descriptions disagreed, so the resolver refused rather than
+    choose. `03 v2.3` names the exclusions inside the rows themselves, so the
+    exception list is now empty. An empty expectation is the strongest form of
+    this test: any new overlap, in either direction, fails it.
     """
-    undecided = {
-        ("PAUSED_USER", "MATERIAL_CHANGE_DETECTED"),
-        ("PAUSED_USER", "RELEVANCE_LOST"),
-    }
     ambiguous = set()
     for state, trigger_id in _keys():
         base = [
@@ -625,48 +630,75 @@ def test_only_the_two_undecided_overlaps_are_ambiguous() -> None:
             if len(found) > 1:
                 ambiguous.add((state, trigger_id))
                 break
-    assert ambiguous == undecided
+    assert ambiguous == set()
 
 
-def test_the_undecided_overlap_on_a_material_change_refuses() -> None:
-    """§8 строка 12 and §9 строка 5 both claim `PAUSED_USER`; neither is chosen."""
-    with pytest.raises(AmbiguousRule) as raised:
-        resolve("PAUSED_USER", "MATERIAL_CHANGE_DETECTED", ResolutionContext())
-    assert {rule.id for rule in raised.value.candidates} == {"R39", "R53"}
+def test_a_material_change_in_a_pause_resolves_to_r53_alone() -> None:
+    """`03 v2.3` §9 строка 5 (`PLS-085`) carries the requirements of both rows.
 
-
-def test_the_undecided_overlap_on_relevance_lost_refuses() -> None:
-    """The consequential one: choosing R55 would bypass R64's routing.
-
-    R55 goes straight to `EXPERIMENT_CLOSURE`. R64 routes to
-    `EVIDENCE_COLLECTION` when the case holds unrecorded available data
-    (`03 v2.1` §9.1, `PLS-068`). A silent preference for the named row would
-    therefore skip a stage `03` admits, which is why the refusal stands until
-    Кирилл decides.
+    The row that wins is the one whose guard describes the situation — a change
+    found by the freshness check that §6 prescribes on leaving the pause — and
+    it keeps materiality by section 15 from the row it displaced, together with
+    that row's records and its demand for a confirmation of the new version.
+    Nothing of §8 строка 12 is lost by the choice.
     """
-    after_planning = ResolutionContext(planning_entered=True, unrecorded_available_data=True)
-    with pytest.raises(AmbiguousRule) as raised:
-        resolve("PAUSED_USER", "RELEVANCE_LOST", after_planning)
-    assert {rule.id for rule in raised.value.candidates} == {"R55", "R64"}
-    assert RULES_BY_ID["R64"].target_for(after_planning) == "EVIDENCE_COLLECTION"
-    assert RULES_BY_ID["R55"].targets == ("EXPERIMENT_CLOSURE",)
+    resolution = resolve("PAUSED_USER", "MATERIAL_CHANGE_DETECTED", ResolutionContext())
+    assert resolution.rule.id == "R53"
+    assert resolution.target == "REVALIDATION_REQUIRED"
+
+    rule = RULES_BY_ID["R53"]
+    assert "раздел 15" in rule.guard_text and "Freshness check" in rule.guard_text
+    for record in ("аннулированные гейты", "затронутые действия", "аннулированные подтверждения"):
+        assert record in rule.required_records, record
+    assert "да на новую версию" in rule.confirmation
+
+
+def test_a_lost_relevance_in_a_pause_after_planning_routes_by_the_predicate() -> None:
+    """`03 v2.3` §9 строка 7 (`PLS-085`) routes instead of closing directly.
+
+    Choosing the old direct route would have skipped `EVIDENCE_COLLECTION`
+    exactly when the `PLS-068` predicate is true — that is, when a performed
+    external action or a received external answer has neither a registered piece
+    of evidence nor a disclosed gap — which is the data loss §9.1 exists to
+    prevent. Both branches end in `EXPERIMENT_CLOSURE` (§7), so routing loses
+    nothing the direct route had.
+    """
+    with_data = ResolutionContext(planning_entered=True, unrecorded_available_data=True)
+    without = ResolutionContext(planning_entered=True, unrecorded_available_data=False)
+
+    for context, expected in ((with_data, "EVIDENCE_COLLECTION"), (without, "EXPERIMENT_CLOSURE")):
+        resolution = resolve("PAUSED_USER", "RELEVANCE_LOST", context)
+        assert resolution.rule.id == "R55"
+        assert resolution.target == expected
+
+    rule = RULES_BY_ID["R55"]
+    assert rule.multi_target and rule.routing is not None
+    assert "действие/его отсутствие" in rule.required_records  # its own, absent from §9 16
+    assert "значение предиката" in rule.required_records  # taken from §9 16
 
     # The neighbouring pre-Planning row is unaffected: it still resolves alone.
     before = ResolutionContext(planning_entered=False, return_state="INTAKE")
     assert resolve("PAUSED_USER", "RELEVANCE_LOST", before).rule.id == "R54"
 
 
-def test_neither_undecided_overlap_is_narrowed_by_an_exclusion() -> None:
-    """The refusal is a property of the catalogue, asserted on the catalogue.
+def test_the_exclusions_are_in_the_rows_and_no_priority_rule_exists() -> None:
+    """How the two overlaps were resolved, asserted on the catalogue.
 
-    The two tests above already fail if either overlap stops being ambiguous.
-    This one names the mechanism that would make it so, so a reader of the
-    catalogue sees why `PAUSED_USER` is left in both source sets.
+    `PLS-085` excludes `PAUSED_USER` inside §8 строка 12 and §9 строка 16 — in
+    the text of the rows — rather than reviving a precedence of named rows over
+    described sets. That precedence was tried once and lost a guard
+    (`PLS-080`), so the catalogue must not carry it: the resolver gets one rule
+    per key because the sets no longer intersect, not because it prefers one.
     """
-    assert "PAUSED_USER" not in RULES_BY_ID["R39"].excluded_states
-    assert "PAUSED_USER" not in RULES_BY_ID["R64"].excluded_states
-    assert "PAUSED_USER" in RULES_BY_ID["R39"].source_states
-    assert "PAUSED_USER" in RULES_BY_ID["R64"].source_states
+    for rule_id in ("R39", "R64"):
+        rule = RULES_BY_ID[rule_id]
+        assert "PAUSED_USER" in rule.source_states  # the described set still covers it…
+        assert "PAUSED_USER" in rule.excluded_states  # …and the row excludes it by name
+
+    # The displaced rows keep working everywhere else.
+    assert resolve("EXECUTION", "MATERIAL_CHANGE_DETECTED", ResolutionContext()).rule.id == "R39"
+    after_planning = ResolutionContext(planning_entered=True, unrecorded_available_data=False)
+    assert resolve("EXECUTION", "RELEVANCE_LOST", after_planning).rule.id == "R64"
 
 
 def test_an_ambiguous_input_would_still_fail_closed() -> None:

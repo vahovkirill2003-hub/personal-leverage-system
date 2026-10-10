@@ -30,6 +30,7 @@ from pls.state_machine import (
     VersionConflict,
     load_case_facts,
 )
+from pls.state_machine.context import ResolutionContext
 from pls.state_machine.executive import (
     CaseDismissed,
     CommandRejected,
@@ -43,7 +44,7 @@ from pls.state_machine.executive import (
     expense_authority,
     load_authoritative_context,
 )
-from pls.state_machine.resolver import AmbiguousRule
+from pls.state_machine.resolver import resolve
 from pls.state_machine.rules import OutcomeKind
 from pls.state_machine.triggers import UnknownTrigger
 
@@ -425,10 +426,21 @@ def test_a_second_case_cannot_take_the_occupied_slot(db: psycopg.Connection) -> 
 # --- the two undecided overlaps stay refused at the executive level --------
 
 
-def test_the_undecided_overlaps_refuse_through_execute_trigger(db: psycopg.Connection) -> None:
-    """The refusal is a property of execution, not only of the resolver."""
+def test_a_resolved_overlap_still_refuses_for_want_of_a_contract(
+    db: psycopg.Connection,
+) -> None:
+    """Two different results, and the distinction is the point of this step.
+
+    The resolver now answers this key unambiguously — `PLS-085` made `R53` the
+    one rule of `03 v2.3` §9 строка 5. Execution is a separate question: the
+    rule has no contract here, so `execute_trigger` refuses with the reason
+    named, and the refusal is a closed route rather than an ambiguity.
+    """
     case_id = seed_case(db, state="PAUSED_USER")
-    with pytest.raises(AmbiguousRule):
+
+    assert resolve("PAUSED_USER", "MATERIAL_CHANGE_DETECTED", ResolutionContext()).rule.id == "R53"
+
+    with pytest.raises(RuleNotExecutable) as raised:
         execute_trigger(
             db,
             TriggerCommand(
@@ -439,6 +451,9 @@ def test_the_undecided_overlaps_refuse_through_execute_trigger(db: psycopg.Conne
                 expected_case_version=1,
             ),
         )
+    complaint = str(raised.value)
+    assert "R53" in complaint
+    assert "TB-08" in complaint and "TB-09" in complaint and "TB-07" in complaint
     assert count(db, "SELECT count(*) FROM state_transition WHERE case_id = %s", (case_id,)) == 1
 
 
@@ -1292,8 +1307,16 @@ def test_a_concurrent_repeat_of_a_creation_makes_one_case(migrated_database: str
 # --- both undecided overlaps refuse, and leave nothing behind --------------
 
 
-def test_both_undecided_overlaps_refuse_and_write_nothing(db: psycopg.Connection) -> None:
-    """`PLS-080`: the refusal is a property of execution, and it is complete."""
+def test_both_resolved_overlaps_refuse_through_execution_and_write_nothing(
+    db: psycopg.Connection,
+) -> None:
+    """`PLS-085` resolved the keys; the routes stay closed, and completely.
+
+    For each key the resolver returns exactly one rule and `execute_trigger`
+    refuses it as a closed route — no event, no transition, no receipt a repeat
+    could replay. `R53` waits on its full contract, `R55` on the authoritative
+    predicate of §9.1 (facts of TB-08) and on the confirmation it requires.
+    """
     for trigger_id, key, state, prepare in (
         ("MATERIAL_CHANGE_DETECTED", "o1", "PAUSED_USER", False),
         ("RELEVANCE_LOST", "o2", "PAUSED_USER", True),
@@ -1318,7 +1341,11 @@ def test_both_undecided_overlaps_refuse_and_write_nothing(db: psycopg.Connection
             db, "SELECT count(*) FROM state_transition WHERE case_id = %s", (case_id,)
         )
 
-        with pytest.raises(AmbiguousRule):
+        expected_rule = "R55" if prepare else "R53"
+        context = ResolutionContext(planning_entered=prepare)
+        assert resolve(state, trigger_id, context).rule.id == expected_rule
+
+        with pytest.raises(RuleNotExecutable) as raised:
             execute_trigger(
                 db,
                 TriggerCommand(
@@ -1329,6 +1356,7 @@ def test_both_undecided_overlaps_refuse_and_write_nothing(db: psycopg.Connection
                     expected_case_version=2 if prepare else 1,
                 ),
             )
+        assert expected_rule in str(raised.value)
 
         assert (
             count(db, "SELECT count(*) FROM event WHERE case_id = %s", (case_id,)) == events_before
