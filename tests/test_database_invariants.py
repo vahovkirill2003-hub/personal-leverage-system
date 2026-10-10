@@ -5,8 +5,6 @@ from pathlib import Path
 
 import psycopg
 import pytest
-from alembic import command
-from alembic.config import Config
 
 ROOT = Path(__file__).resolve().parents[1]
 TEST_DATABASE_URL = os.environ.get("PLS_TEST_DATABASE_URL", "")
@@ -23,20 +21,17 @@ def uid(number: int) -> str:
 
 
 @pytest.fixture(scope="module")
-def db() -> psycopg.Connection:
-    previous = os.environ.get("DATABASE_URL")
-    os.environ["DATABASE_URL"] = TEST_DATABASE_URL
-    try:
-        config = Config(ROOT / "alembic.ini")
-        command.upgrade(config, "head")
-        connection = psycopg.connect(TEST_DATABASE_URL, autocommit=True)
-        yield connection
-        connection.close()
-    finally:
-        if previous is None:
-            os.environ.pop("DATABASE_URL", None)
-        else:
-            os.environ["DATABASE_URL"] = previous
+def db(migrated_database: str) -> psycopg.Connection:
+    """Autocommit, because these tests assert what PostgreSQL itself refuses.
+
+    A rejected statement must be rejected on its own, not swallowed by a
+    surrounding transaction that is rolled back anyway. The schema is migrated
+    and the rows are removed by the session fixture in `conftest.py`, which owns
+    them; this fixture owns only the connection.
+    """
+    connection = psycopg.connect(migrated_database, autocommit=True)
+    yield connection
+    connection.close()
 
 
 def rejects(db: psycopg.Connection, sql: str, params: tuple[object, ...] = ()) -> None:

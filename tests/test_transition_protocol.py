@@ -14,8 +14,6 @@ from uuid import UUID
 
 import psycopg
 import pytest
-from alembic import command
-from alembic.config import Config
 
 from pls.event_ledger import EventRecord, append_event
 from pls.ids import is_uuid7, uuid7
@@ -41,21 +39,6 @@ pytestmark = pytest.mark.skipif(
     not TEST_DATABASE_URL,
     reason="PLS_TEST_DATABASE_URL is required for PostgreSQL transition tests",
 )
-
-
-@pytest.fixture(scope="module")
-def migrated_database() -> str:
-    previous = os.environ.get("DATABASE_URL")
-    os.environ["DATABASE_URL"] = TEST_DATABASE_URL
-    try:
-        config = Config(ROOT / "alembic.ini")
-        command.upgrade(config, "head")
-        yield TEST_DATABASE_URL
-    finally:
-        if previous is None:
-            os.environ.pop("DATABASE_URL", None)
-        else:
-            os.environ["DATABASE_URL"] = previous
 
 
 @pytest.fixture()
