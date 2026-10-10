@@ -131,12 +131,6 @@ def _json(value: object) -> str:
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 
 
-def _scalar(cursor: psycopg.Cursor, sql: str, params: tuple[object, ...]) -> object | None:
-    cursor.execute(sql, params)
-    row = cursor.fetchone()
-    return None if row is None else row[0]
-
-
 def issue_decision_intent(
     connection: psycopg.Connection,
     *,
@@ -324,6 +318,21 @@ def consume_decision_intent(connection: psycopg.Connection, token: str) -> Conse
                     " no-op, not a second consent"
                 )
 
+            # The case row is locked before its revision is read, and the lock
+            # is held until the consent is written. Without it the freshness
+            # check and the INSERT straddle a window in which a concurrent
+            # `PublishRevision` can move the case: the check would pass against
+            # the old revision and the consent would be created against a
+            # revision the case had already left, which is the one thing
+            # `19` §1.3 exists to prevent. This is the same row lock the
+            # transition protocol takes (`17 v0.6` §3.2), so a transition and a
+            # consume serialise against each other rather than interleaving.
+            cursor.execute("SELECT 1 FROM case_record WHERE id = %s FOR UPDATE", (case_id,))
+            if cursor.fetchone() is None:
+                raise DecisionIntentRejected(
+                    f"intent {intent_id} names case {case_id}, which does not exist"
+                )
+
             if expired:
                 _mark(cursor, intent_id, "expired")
                 refusal = (
@@ -442,25 +451,54 @@ def _revision_moved_on(
     revision_id: UUID | None,
     content_hash: str | None,
 ) -> str | None:
-    """`19` §1.3: is the revision that was shown still the case's revision?
+    """`19` §1.3: is the revision that was shown still *the* revision of the case?
 
-    Returns the reason it is not, or `None` when it still is. When the intent
-    carries no revision — the decision moment preceded the first published one —
-    there is nothing to compare, and inventing a comparison would be the
-    fictitious binding `14 v0.5` §3.5.1 refuses. The intent's own columns are
-    nullable for exactly that case, and what binds such a consent is
-    `subject_hash`, which is mandatory for `kind='linked_case'`.
+    Exact equality, `NULL` included. Three things are checked, and each one was
+    a way for a consent to end up bound to something that was not shown:
+
+    * the case's `current_revision_id` equals the intent's, where "both unset"
+      counts as equal and "one unset" does not. A case that has since published
+      its first revision has moved on exactly as much as one that published its
+      second, and treating an unset side as "nothing to compare" would consume
+      the intent against the newer revision.
+    * the revision belongs to this case. `dossier_revision` is reached through
+      `dossier`, and nothing in the schema stops an intent from naming a
+      revision of a different case — the composite FK on `consent` checks that
+      the pair (revision, hash) exists, not whose it is.
+    * the revision still hashes to what was shown.
+
+    The caller holds the case row locked, so the answer cannot go stale between
+    this check and the consent.
     """
+    cursor.execute(
+        """
+        SELECT c.current_revision_id, d.case_id, r.content_hash
+        FROM case_record c
+        LEFT JOIN dossier_revision r ON r.id = %s
+        LEFT JOIN dossier d ON d.id = r.dossier_id
+        WHERE c.id = %s
+        """,
+        (revision_id, case_id),
+    )
+    row = cursor.fetchone()
+    if row is None:  # pragma: no cover - the caller has already locked the case
+        return f"case {case_id} does not exist"
+    current, revision_case, stored_hash = row
+
+    if current != revision_id:
+        return f"the case is on revision {current} and the intent was issued on {revision_id}"
     if revision_id is None:
+        # Both unset: there is no revision to own or to hash, and what binds
+        # such a consent is its `subject_hash` (mandatory for the one kind that
+        # may be issued without a revision — `14 v0.5` §3.5.1).
         return None
-    current = _scalar(
-        cursor, "SELECT current_revision_id FROM case_record WHERE id = %s", (case_id,)
-    )
-    if current is not None and current != revision_id:
-        return f"the case moved to revision {current} after the intent was issued on {revision_id}"
-    stored = _scalar(
-        cursor, "SELECT content_hash FROM dossier_revision WHERE id = %s", (revision_id,)
-    )
-    if stored is not None and content_hash is not None and stored != content_hash:
+    if revision_case is None:
+        return f"revision {revision_id} does not exist"
+    if revision_case != case_id:
+        return (
+            f"revision {revision_id} belongs to case {revision_case}, not to {case_id};"
+            " a confirmation cannot be bound to another case's revision"
+        )
+    if stored_hash != content_hash:
         return f"revision {revision_id} no longer hashes to what was shown"
     return None

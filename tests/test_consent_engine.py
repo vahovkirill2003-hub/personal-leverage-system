@@ -334,7 +334,7 @@ def test_a_stale_revision_supersedes_instead_of_consuming(db: psycopg.Connection
 
     with pytest.raises(IntentNotPending) as raised:
         consume_decision_intent(db, issued.token)
-    assert "moved to revision" in str(raised.value)
+    assert "the case is on revision" in str(raised.value)
     assert count(db, "SELECT count(*) FROM consent WHERE case_id = %s", (case_id,)) == 0
 
     # §8.4 row 2 marks it `superseded`, and the mark survives the refusal: an

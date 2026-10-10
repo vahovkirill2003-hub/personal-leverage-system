@@ -9,17 +9,21 @@ guards of `03`: the consent is **exact-bound**, and the expense fields are
 
 Three consequences shape this module.
 
-* **The case is read, never passed.** A grant's `case_id` comes from its
-  consent and an expense's from its grant. A caller that could name the case
-  could name a different one, and the composite FK would not notice:
+* **The scope is read, never passed.** A grant's `case_id` and its whole scope
+  come from its consent and that consent's intent; an expense's case comes from
+  its grant. A caller that could name the terms could name terms nobody
+  confirmed, and the composite FK would not notice:
   `expense → authority_grant(id, consent_id)` binds the expense to the grant's
-  consent, not to anybody's idea of the case.
-* **The money in the scope is the money that was confirmed.** `G10` requires
-  the amount, the purpose and the risk to have been confirmed individually
-  (`03 v2.3` §5), so a money scope is admitted only when the consent's own
-  intent carries the same three fields with the same values. The intent is the
-  only record of what the question was; the grant restating it differently
-  would be a grant for a decision nobody made.
+  consent, not to anybody's idea of what was agreed.
+* **Only a defined subject grounds authority.** `G10` requires the amount, the
+  purpose and the risk to have been confirmed individually (`03 v2.3` §5), and
+  an expense intent carries those fields field by field — so `kind='expense'`
+  is the one kind that grounds a grant. For every other kind the subject of an
+  *action* authority has no canonical form: `PLS-083` defines a subject only
+  for `kind='linked_case'`, and that subject is the launch of a linked case,
+  not a permission to act. Such kinds are refused rather than assembled out of
+  caller-supplied `scope_*` parameters, and the action columns of a grant are
+  left empty for the same reason.
 * **Scope is changed by replacement, not by UPDATE.** `14 v0.5` §3 exposes only
   `status` to UPDATE (the trigger `trg_authority_grant_update` enforces it), so
   the way to change a scope is `invalidate_grant` plus a new cycle. There is
@@ -37,7 +41,6 @@ the authoritative register those contracts will read, which is what `03 v2.3`
 
 from __future__ import annotations
 
-import json
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
@@ -101,10 +104,6 @@ class RequestedExpense:
     currency: str
 
 
-def _json(value: object) -> str:
-    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-
-
 def _consent_terms(cursor: psycopg.Cursor, consent_id: UUID) -> tuple:
     cursor.execute(
         """
@@ -127,32 +126,51 @@ def grant_authority(
     connection: psycopg.Connection,
     *,
     consent_id: UUID,
-    scope_data: dict[str, object],
-    scope_action_ref: str | None = None,
-    scope_addressee: str | None = None,
-    scope_amount: Decimal | None = None,
-    scope_currency: str | None = None,
-    scope_purpose: str | None = None,
     valid_until: datetime | None = None,
 ) -> GrantedAuthority:
-    """Create one grant bound to one consent, with the scope that was confirmed.
+    """Create one grant from one consent, with the scope that consent confirmed.
 
-    The money triple is admitted only when the consent's intent asked about
-    exactly it. That is the whole of "exact-bound" on the authorisation side:
-    the consent already carries `revision_id` and `content_hash` by a composite
-    FK, so *which revision* was shown is settled by the schema; what is settled
-    here is *which terms*.
+    The scope is **read**, not passed. `17 v0.6` §1.2 asks that the consent be
+    exact-bound, and a caller that could name the terms could name terms nobody
+    confirmed: a `scope_action_ref`, a `scope_addressee` or a `scope_data`
+    supplied here would be authority invented at the call site and then read
+    back later as if it had been agreed. So the money triple comes from the
+    consent's own intent — the only record of what the question was — and the
+    action dimensions are left empty, because no accepted record confirms them.
+    `G09_ACTION_AUTHORIZED` stays with TB-09 and unimplemented for the same
+    reason.
+
+    Only `kind='expense'` grounds a grant. That is not a narrowing choice but
+    the extent of the defined subjects: the money triple is confirmed field by
+    field on the intent, while for every other kind the subject of an *action*
+    authority has no canonical form at all (`PLS-083` defines a subject for
+    `kind='linked_case'` and for nothing else, and that subject is the launch
+    of a linked case, not a permission to act). An undefined kind of authority
+    is refused rather than assembled out of whatever the caller passed.
+
+    `valid_until` is the one caller-supplied field. It can only narrow the
+    authority — an expiry withholds, it never adds — so it cannot turn into a
+    permission nobody gave. Two calls that disagree about it are a conflict,
+    not a repeat.
     """
-    money = (scope_amount, scope_currency, scope_purpose)
-    if any(part is not None for part in money) and not all(part is not None for part in money):
-        raise AuthorityRejected(
-            "a money scope is the triple amount+currency+purpose: `03 v2.3` §5"
-            " requires the amount, the purpose and the risk to be confirmed"
-            " individually, and two thirds of a confirmed expense is not one"
-        )
-
     with connection.transaction():
         with connection.cursor() as cursor:
+            # The serialisation point: the consent row, locked before anything
+            # is read about it. `consent` is append-only, so this lock contends
+            # with nothing except another `grant_authority` on the same
+            # confirmation — which is exactly the race to serialise. The second
+            # caller waits here, and then sees the first caller's grant through
+            # the idempotency check below instead of inserting a second one.
+            # No new schema constraint is needed for that; a `UNIQUE
+            # (consent_id)` would additionally bind hand-written SQL, and
+            # whether to add one stays a schema question.
+            cursor.execute("SELECT 1 FROM consent WHERE id = %s FOR UPDATE", (consent_id,))
+            if cursor.fetchone() is None:
+                raise AuthorityRejected(
+                    f"no consent {consent_id}: a grant rests on a confirmation that"
+                    " exists, and an id is not one"
+                )
+
             case_id, revoked_by, kind, amount, currency, purpose = _consent_terms(
                 cursor, consent_id
             )
@@ -161,90 +179,43 @@ def grant_authority(
                     f"consent {consent_id} was revoked by {revoked_by}; a revoked"
                     " confirmation cannot be the ground of new authority"
                 )
-
-            if scope_amount is None:
-                if kind == "expense":
-                    raise AuthorityRejected(
-                        f"consent {consent_id} confirmed an expense of {amount} {currency},"
-                        " so a grant resting on it carries that money scope: a grant"
-                        " without it would authorise an action the question never asked about"
-                    )
-            else:
-                if kind != "expense":
-                    raise AuthorityRejected(
-                        f"consent {consent_id} is of kind {kind!r}, which carries no money"
-                        " field, so it cannot authorise a money scope. `17 v0.6` §4:"
-                        " пакетные consents «никогда не содержат денежного поля»"
-                    )
-                asked = (amount, currency, purpose)
-                if (Decimal(scope_amount), scope_currency, scope_purpose) != (
-                    Decimal(amount),
-                    currency,
-                    purpose,
-                ):
-                    raise AuthorityRejected(
-                        f"the scope {scope_amount} {scope_currency} for {scope_purpose!r} is"
-                        f" not what consent {consent_id} confirmed ({asked[0]} {asked[1]} for"
-                        f" {asked[2]!r}); `17 v0.6` §4 invalidates the cycle on any changed"
-                        " parameter instead of widening the grant"
-                    )
+            if kind != "expense":
+                raise AuthorityRejected(
+                    f"consent {consent_id} is of kind {kind!r}, and no accepted record"
+                    " says what authority that confirms. Only an expense intent carries"
+                    " its subject field by field (amount, currency, purpose), so only"
+                    " `kind='expense'` grounds a grant; the subject of an action"
+                    " authority has no canonical form yet and `PLS-083` defines one only"
+                    " for 'linked_case' — the launch of a linked case, not a permission"
+                    " to act. Assembling a scope from the caller's own parameters would"
+                    " invent the authority it then records"
+                )
 
             # T06 (`22` §1): a repeat creates no second domain effect. The
             # consent is the key — `17 v0.6` §4 makes a changed parameter a new
             # cycle, which is a new intent and a new consent, so two grants on
             # one confirmation would be two authorities where one was given.
-            # An identical repeat therefore returns the grant that exists and a
-            # differing one is a conflict.
-            #
-            # Enforced here and **not** by the database, which is weaker than
-            # the comparable rules: `14 v0.5` §5 п. 16 gives `linked_case` a
-            # UNIQUE on `consent_id` and the schema gives `expense` one, but §3
-            # gives `authority_grant` only `UNIQUE (id, consent_id)`, which is
-            # the composite FK's target and permits a second row. Adding
-            # `UNIQUE (consent_id)` is a schema decision (it would also settle
-            # whether a `PLS-023` batch is one grant or several), so until it is
-            # taken two concurrent first calls can both insert.
             cursor.execute(
-                """
-                SELECT id, scope_action_ref, scope_data, scope_addressee, scope_amount,
-                       scope_currency, scope_purpose, valid_until
-                FROM authority_grant WHERE consent_id = %s FOR UPDATE
-                """,
+                "SELECT id, valid_until FROM authority_grant WHERE consent_id = %s",
                 (consent_id,),
             )
             existing = cursor.fetchone()
             if existing is not None:
-
-                def _amount(value: object) -> Decimal | None:
-                    # `numeric` round-trips as Decimal, but a caller may pass an
-                    # int; comparing 1200 against Decimal('1200.00') as objects
-                    # would call an identical repeat a conflict.
-                    return None if value is None else Decimal(str(value))
-
-                stored = (*existing[1:4], _amount(existing[4]), *existing[5:])
-                asked_scope = (
-                    scope_action_ref,
-                    scope_data,
-                    scope_addressee,
-                    _amount(scope_amount),
-                    scope_currency,
-                    scope_purpose,
-                    valid_until,
-                )
-                if stored != asked_scope:
+                if existing[1] != valid_until:
                     raise AuthorityRejected(
-                        f"consent {consent_id} already grounds grant {existing[0]} with a"
-                        " different scope; `17 v0.6` §4 makes a changed parameter a new"
-                        " cycle — a new intent and a new consent — not a second grant on"
-                        " the same confirmation"
+                        f"consent {consent_id} already grounds grant {existing[0]}, valid"
+                        f" until {existing[1]}, and this call asks for {valid_until};"
+                        " `17 v0.6` §4 makes a changed parameter a new cycle — a new"
+                        " intent and a new consent — not a second grant on the same"
+                        " confirmation"
                     )
                 return GrantedAuthority(
                     grant_id=existing[0],
                     case_id=case_id,
                     consent_id=consent_id,
-                    scope_amount=scope_amount,
-                    scope_currency=scope_currency,
-                    scope_purpose=scope_purpose,
+                    scope_amount=amount,
+                    scope_currency=currency,
+                    scope_purpose=purpose,
                     valid_until=valid_until,
                     replayed=True,
                 )
@@ -255,28 +226,17 @@ def grant_authority(
                 INSERT INTO authority_grant
                   (id, case_id, consent_id, scope_action_ref, scope_data, scope_addressee,
                    scope_amount, scope_currency, scope_purpose, valid_until, status)
-                VALUES (%s, %s, %s, %s, %s::jsonb, %s, %s, %s, %s, %s, 'active')
+                VALUES (%s, %s, %s, NULL, '{}'::jsonb, NULL, %s, %s, %s, %s, 'active')
                 """,
-                (
-                    grant_id,
-                    case_id,
-                    consent_id,
-                    scope_action_ref,
-                    _json(scope_data),
-                    scope_addressee,
-                    scope_amount,
-                    scope_currency,
-                    scope_purpose,
-                    valid_until,
-                ),
+                (grant_id, case_id, consent_id, amount, currency, purpose, valid_until),
             )
     return GrantedAuthority(
         grant_id=grant_id,
         case_id=case_id,
         consent_id=consent_id,
-        scope_amount=scope_amount,
-        scope_currency=scope_currency,
-        scope_purpose=scope_purpose,
+        scope_amount=amount,
+        scope_currency=currency,
+        scope_purpose=purpose,
         valid_until=valid_until,
     )
 
@@ -288,6 +248,11 @@ def invalidate_grant(connection: psycopg.Connection, grant_id: UUID, *, status: 
     and it is one-way: a spent or revoked grant is not reactivated, because the
     confirmation behind it was spent or withdrawn with it. A changed parameter
     is a new cycle, per `17 v0.6` §4, not a status move back to `active`.
+
+    The conditional UPDATE takes the same row lock `request_expense` holds, so
+    the two cannot interleave: an invalidation that commits first makes the
+    expense refuse, and one that arrives second finds the grant it is revoking
+    unchanged in status and revokes it, the recorded expense standing.
     """
     if status not in TERMINAL_GRANT_STATUSES:
         raise AuthorityRejected(
@@ -328,6 +293,13 @@ def request_expense(
     One-time is the database's: `expense.consent_id` is UNIQUE, so the second
     expense on the same confirmation is refused by PostgreSQL, not by this
     function — invariant I9 holds against a worker writing SQL by hand (T04).
+
+    The grant row is taken `FOR UPDATE`, which is what keeps this from racing
+    `invalidate_grant`. Without the lock both could read `active` and the
+    expense could land after the revocation committed; with it the two
+    serialise, and whichever runs second sees the other's result — a revoked
+    grant authorises nothing, and an expense already recorded is not undone by
+    a later revocation (the grant is spent, which is what `consumed` is for).
     """
     fields = {
         "request_currency": request_currency,
@@ -353,6 +325,7 @@ def request_expense(
                        g.scope_purpose, g.valid_until, c.revoked_by_consent_id
                 FROM authority_grant g JOIN consent c ON c.id = g.consent_id
                 WHERE g.id = %s
+                FOR UPDATE OF g
                 """,
                 (grant_id,),
             )

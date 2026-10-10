@@ -59,6 +59,28 @@ RISK = "синтетический риск: невозврат при отме�
 TERM = "синтетический срок: 3 дня"
 ACTION_REF = "synthetic://action/1"
 
+#: A fixed synthetic late answer, so the subject below is deterministic.
+LATE_EVIDENCE_ID = UUID("01980000-0000-7000-8000-00000000009a")
+
+
+def a_linked_case_subject(old_case_id: UUID) -> dict[str, object]:
+    """The twelve fields of `14 v0.5` §3.5.1, needed only to issue such an intent."""
+    key = f"test/{old_case_id}/{{}}/{{}}"
+    return {
+        "baseline_difference_ref": key.format("a" * 64, "baseline-diff.md"),
+        "baseline_difference_sha256": "a" * 64,
+        "baseline_ref": key.format("b" * 64, "baseline.md"),
+        "baseline_sha256": "b" * 64,
+        "boundary_ground": "baseline_incomparable",
+        "late_evidence_id": str(LATE_EVIDENCE_ID),
+        "materials_ref": key.format("c" * 64, "materials.md"),
+        "materials_sha256": "c" * 64,
+        "new_question_ref": key.format("d" * 64, "question.md"),
+        "new_question_sha256": "d" * 64,
+        "old_case_id": str(old_case_id),
+        "relation_type": "new_question",
+    }
+
 
 @pytest.fixture()
 def db(migrated_database: str) -> psycopg.Connection:
@@ -136,15 +158,11 @@ def a_consent(
 
 
 def a_grant(db: psycopg.Connection, consent_id: UUID, **overrides: object):
-    terms: dict[str, object] = {
-        "scope_data": {"action": "synthetic purchase"},
-        "scope_action_ref": ACTION_REF,
-        "scope_amount": AMOUNT,
-        "scope_currency": CURRENCY,
-        "scope_purpose": PURPOSE,
-    }
-    terms.update(overrides)
-    return grant_authority(db, consent_id=consent_id, **terms)  # type: ignore[arg-type]
+    """A grant takes its consent and, optionally, an expiry — nothing else.
+
+    The scope is read from the consent's intent, so there is no scope to pass.
+    """
+    return grant_authority(db, consent_id=consent_id, **overrides)  # type: ignore[arg-type]
 
 
 def an_expense(db: psycopg.Connection, grant_id: UUID, **overrides: object):
@@ -181,85 +199,98 @@ def test_a_grant_carries_the_case_and_terms_of_its_consent(db: psycopg.Connectio
         (granted.grant_id,),
     ).fetchone()
     assert row == (case_id, consent_id, "active", AMOUNT, CURRENCY, PURPOSE)
+    # The action dimensions are empty, because nothing confirmed them. A
+    # `scope_action_ref` or `scope_addressee` written from a caller's argument
+    # would be read back later as authority that had been agreed.
+    assert db.execute(
+        "SELECT scope_action_ref, scope_addressee, scope_data FROM authority_grant WHERE id = %s",
+        (granted.grant_id,),
+    ).fetchone() == (None, None, {})
 
 
 @pytest.mark.parametrize(
-    "overrides",
+    "kind",
     [
-        {"scope_amount": Decimal("1200.01")},
-        {"scope_currency": "USD"},
-        {"scope_purpose": "синтетическая закупка доступа "},
-        {"scope_purpose": "другая цель"},
+        "action",
+        "UA",
+        "gap",
+        "extra_time",
+        "review_stop",
+        "closure_obligation",
+        "decision_update",
+        "linked_case",
     ],
 )
-def test_a_grant_outside_the_confirmed_terms_is_refused(
-    db: psycopg.Connection, overrides: dict[str, object]
-) -> None:
-    """`17 v0.6` §4: a changed parameter invalidates the cycle, it does not widen it.
+def test_only_a_confirmed_subject_grounds_authority(db: psycopg.Connection, kind: str) -> None:
+    """Every kind but `expense` is refused, including `linked_case`.
 
-    A trailing space is in the list on purpose: `14 v0.5` §3.5.1 replaces
-    normalisation with refusal throughout, so a purpose that merely looks the
-    same is a different purpose here too.
+    An expense intent carries its subject field by field — amount, currency,
+    purpose — so `GrantAuthority` can read what was confirmed. No other kind
+    does: the subject of an *action* authority has no canonical form, and the
+    one subject `PLS-083` defines is the launch of a linked case, not a
+    permission to act. Without this a `linked_case` consent — a confirmation to
+    open a new case — would ground a grant for something else entirely, with
+    the scope supplied by whoever called.
+
+    Refused rather than invented: opening these kinds needs a decision about
+    what their subject is, which is not an implementation choice.
     """
     case_id, revision_id, content_hash = seed_case(db)
-    consent_id = a_consent(db, case_id, revision_id, content_hash)
-
-    with pytest.raises(AuthorityRejected, match="not what consent"):
-        a_grant(db, consent_id, **overrides)
-
-    db.rollback()
-    assert _count(db, "authority_grant", consent_id) == 0
-
-
-def test_a_consent_that_is_not_about_money_cannot_authorise_money(
-    db: psycopg.Connection,
-) -> None:
-    """`17 v0.6` §4: a non-money consent «никогда не содержит денежного поля»."""
-    case_id, revision_id, content_hash = seed_case(db)
-    consent_id = a_consent(
+    subject = a_linked_case_subject(case_id) if kind == "linked_case" else {}
+    issued = issue_decision_intent(
         db,
-        case_id,
-        revision_id,
-        content_hash,
-        kind="action",
-        amount=None,
-        currency=None,
-        purpose=None,
+        case_id=case_id,
+        kind=kind,
+        subject_refs=subject,
+        shown_risks_ref="synthetic://shown/1",
+        allowed_responses=["APPROVE", "DECLINE"],
+        idempotency_key=f"idem-{uuid7()}",
+        revision_id=revision_id,
+        content_hash=content_hash,
     )
+    consent_id = consume_decision_intent(db, issued.token).consent_id
 
-    with pytest.raises(AuthorityRejected, match="carries no money field"):
+    with pytest.raises(AuthorityRejected, match="no accepted record"):
         a_grant(db, consent_id)
 
     db.rollback()
     assert _count(db, "authority_grant", consent_id) == 0
 
 
-def test_a_money_consent_cannot_be_spent_as_a_free_action(db: psycopg.Connection) -> None:
-    """The other direction: dropping the money scope would hide what was confirmed."""
+def test_one_confirmation_grounds_one_grant(db: psycopg.Connection) -> None:
+    """T06: a repeat of the same input creates no second domain effect."""
     case_id, revision_id, content_hash = seed_case(db)
     consent_id = a_consent(db, case_id, revision_id, content_hash)
 
-    with pytest.raises(AuthorityRejected, match="carries that money scope"):
-        a_grant(db, consent_id, scope_amount=None, scope_currency=None, scope_purpose=None)
+    first = a_grant(db, consent_id)
+    again = a_grant(db, consent_id)
+
+    assert again.grant_id == first.grant_id
+    assert again.replayed and not first.replayed
+    assert _count(db, "authority_grant", consent_id) == 1
 
 
-@pytest.mark.parametrize(
-    "partial",
-    [
-        {"scope_currency": None},
-        {"scope_purpose": None},
-        {"scope_amount": None},
-    ],
-)
-def test_two_thirds_of_a_money_scope_is_refused(
-    db: psycopg.Connection, partial: dict[str, object]
-) -> None:
-    """`03 v2.3` §5: amount, purpose and risk are confirmed individually."""
+def test_a_second_grant_on_other_terms_is_a_conflict(db: psycopg.Connection) -> None:
+    """Not a repeat: `valid_until` is the one term a caller sets, so it can differ.
+
+    `17 v0.6` §4 makes a changed parameter a new cycle — a new intent and a new
+    consent — not a second grant on the same confirmation.
+    """
     case_id, revision_id, content_hash = seed_case(db)
     consent_id = a_consent(db, case_id, revision_id, content_hash)
+    first = a_grant(db, consent_id)
 
-    with pytest.raises(AuthorityRejected, match="triple"):
-        a_grant(db, consent_id, **partial)
+    with pytest.raises(AuthorityRejected, match="already grounds grant"):
+        a_grant(db, consent_id, valid_until=datetime.now(UTC) + timedelta(days=1))
+
+    db.rollback()
+    assert _count(db, "authority_grant", consent_id) == 1
+    assert (
+        db.execute(
+            "SELECT valid_until FROM authority_grant WHERE id = %s", (first.grant_id,)
+        ).fetchone()[0]
+        is None
+    )
 
 
 def test_a_grant_needs_a_consent_that_exists(db: psycopg.Connection) -> None:
@@ -466,25 +497,6 @@ def test_an_expense_after_the_grant_lapsed_is_refused(db: psycopg.Connection) ->
     granted = a_grant(db, consent_id, valid_until=datetime.now(UTC) - timedelta(minutes=1))
 
     with pytest.raises(ExpenseRejected, match="was valid until"):
-        an_expense(db, granted.grant_id)
-
-
-def test_a_free_action_grant_authorises_no_expense(db: psycopg.Connection) -> None:
-    """Authority held elsewhere in the case is not authority for this amount."""
-    case_id, revision_id, content_hash = seed_case(db)
-    consent_id = a_consent(
-        db,
-        case_id,
-        revision_id,
-        content_hash,
-        kind="action",
-        amount=None,
-        currency=None,
-        purpose=None,
-    )
-    granted = a_grant(db, consent_id, scope_amount=None, scope_currency=None, scope_purpose=None)
-
-    with pytest.raises(ExpenseRejected, match="carries no money scope"):
         an_expense(db, granted.grant_id)
 
 
@@ -712,52 +724,3 @@ def _count(db: psycopg.Connection, table: str, consent_id: UUID) -> int:
     return db.execute(  # type: ignore[index]
         f"SELECT count(*) FROM {table} WHERE consent_id = %s", (consent_id,)
     ).fetchone()[0]
-
-
-def test_one_confirmation_grounds_one_grant(db: psycopg.Connection) -> None:
-    """T06: a repeat of the same input creates no second domain effect.
-
-    The consent is the key, because `17 v0.6` §4 makes a changed parameter a
-    new cycle — a new intent and a new consent — so two grants on one
-    confirmation would be two authorities where one was given.
-    """
-    case_id, revision_id, content_hash = seed_case(db)
-    consent_id = a_consent(db, case_id, revision_id, content_hash)
-
-    first = a_grant(db, consent_id)
-    again = a_grant(db, consent_id)
-
-    assert again.grant_id == first.grant_id
-    assert again.replayed and not first.replayed
-    assert _count(db, "authority_grant", consent_id) == 1
-
-
-def test_a_second_grant_with_another_scope_is_a_conflict(db: psycopg.Connection) -> None:
-    """Not a repeat: the same confirmation cannot grow a second, wider authority.
-
-    Only a free-action consent can show this, because a money scope is already
-    pinned to the intent's own terms — here the two grants differ in
-    `scope_data`, which nothing else constrains.
-    """
-    case_id, revision_id, content_hash = seed_case(db)
-    consent_id = a_consent(
-        db,
-        case_id,
-        revision_id,
-        content_hash,
-        kind="action",
-        amount=None,
-        currency=None,
-        purpose=None,
-    )
-    free = {"scope_amount": None, "scope_currency": None, "scope_purpose": None}
-    first = a_grant(db, consent_id, scope_data={"action": "one"}, **free)
-
-    with pytest.raises(AuthorityRejected, match="already grounds grant"):
-        a_grant(db, consent_id, scope_data={"action": "two"}, **free)
-
-    db.rollback()
-    assert _count(db, "authority_grant", consent_id) == 1
-    assert db.execute(
-        "SELECT scope_data FROM authority_grant WHERE id = %s", (first.grant_id,)
-    ).fetchone()[0] == {"action": "one"}
