@@ -35,6 +35,7 @@ from pls.state_machine import (
 from pls.state_machine.executive import (
     CaseDismissed,
     CommandRejected,
+    ContextUnavailable,
     ExecutionResult,
     PreconditionFailed,
     ProtocolMismatch,
@@ -135,6 +136,16 @@ def late_evidence_payload() -> dict[str, object]:
         "strength": "умеренное",
         "rationale": "синтетическое обоснование",
     }
+
+
+def case_snapshot(connection: psycopg.Connection, case_id: UUID) -> tuple[object, ...]:
+    """Everything a disposition must leave alone (`17 v0.4` §3.2)."""
+    with connection.cursor() as cursor:
+        return cursor.execute(
+            "SELECT current_state, current_status, case_version, terminal_locked_at"
+            " FROM case_record WHERE id = %s",
+            (case_id,),
+        ).fetchone()
 
 
 def count(connection: psycopg.Connection, sql: str, params: tuple[object, ...]) -> int:
@@ -1602,3 +1613,166 @@ def test_the_single_user_scope_is_enforced_by_the_database(db: psycopg.Connectio
                     "INSERT INTO active_experiment_slot (user_scope, case_id) VALUES (%s, %s)",
                     ("another-user", uuid7()),
                 )
+
+
+# --- the relevance route into the non-transition commit (§3.4, R63) --------
+
+
+@pytest.mark.parametrize("state", ["INTAKE", "CLARIFICATION", "FACT_UNKNOWN_MAPPING"])
+def test_a_lost_relevance_before_planning_ends_the_entry_without_a_transition(
+    db: psycopg.Connection, state: str
+) -> None:
+    """`03 v2.2` §9 строка 15 (R63) runs the same non-transition commit as R03.
+
+    The entry is closed administratively: a dismissal row appears, and the case
+    itself is left exactly as it was — `17 v0.4` §3.2 gives
+    `ADMINISTRATIVE_DISPOSITION` no `state_transition` and no version bump.
+    """
+    case_id = seed_case(db, state=state)
+    before = case_snapshot(db, case_id)
+    transitions_before = count(
+        db, "SELECT count(*) FROM state_transition WHERE case_id = %s", (case_id,)
+    )
+
+    result = execute_trigger(
+        db,
+        TriggerCommand(
+            trigger_id="RELEVANCE_LOST",
+            actor_type="user",
+            idempotency_key=f"rel-{state}",
+            case_id=case_id,
+            expected_case_version=1,
+            payload=dismissal_payload(ground="RELEVANCE_LOST"),
+        ),
+    )
+
+    assert result.rule_id == "R63"
+    assert result.outcome_kind is OutcomeKind.ADMINISTRATIVE_DISPOSITION
+    assert result.transition_id is None
+    assert result.to_state is None
+    assert result.case_version_after == result.case_version_before == 1
+
+    with db.cursor() as cursor:
+        cursor.execute(
+            "SELECT applied_rule, disposition, stage FROM pre_experiment_dismissal"
+            " WHERE case_id = %s",
+            (case_id,),
+        )
+        assert cursor.fetchone() == ("R63", "PRE_EXPERIMENT_DISMISSED", state)
+    assert case_snapshot(db, case_id) == before
+    assert (
+        count(db, "SELECT count(*) FROM state_transition WHERE case_id = %s", (case_id,))
+        == transitions_before
+    )
+
+
+def test_the_dismissal_records_the_event_that_happened(db: psycopg.Connection) -> None:
+    """The ledger names the event, the dismissal row names the disposition.
+
+    R03 is started by `PRE_EXPERIMENT_DISMISSED` and R63 by `RELEVANCE_LOST`
+    (`17 v0.4` §1.2, `RecordRelevanceOutcome`). Stamping the disposition on both
+    would report an event that did not happen and, worse, lose the relevance
+    loss — the fact `G27` reads back when a later command cites it.
+    """
+    for trigger_id, ground, expected_rule in (
+        ("PRE_EXPERIMENT_DISMISSED", "OUT_OF_DOMAIN", "R03"),
+        ("RELEVANCE_LOST", "RELEVANCE_LOST", "R63"),
+    ):
+        case_id = seed_case(db)
+        result = execute_trigger(
+            db,
+            TriggerCommand(
+                trigger_id=trigger_id,
+                actor_type="user",
+                idempotency_key=f"ev-{trigger_id}",
+                case_id=case_id,
+                expected_case_version=1,
+                payload=dismissal_payload(ground=ground),
+            ),
+        )
+        assert result.rule_id == expected_rule
+        with db.cursor() as cursor:
+            cursor.execute("SELECT type FROM event WHERE id = %s", (result.event_id,))
+            assert cursor.fetchone()[0] == trigger_id
+            cursor.execute(
+                "SELECT disposition FROM pre_experiment_dismissal WHERE case_id = %s", (case_id,)
+            )
+            assert cursor.fetchone()[0] == "PRE_EXPERIMENT_DISMISSED"
+
+
+def test_a_cited_relevance_loss_must_already_be_recorded(db: psycopg.Connection) -> None:
+    """Citing a loss and recording one are different acts, and stay different.
+
+    `G27` admits the ground "relevance lost" on the command that records the
+    loss. A `PRE_EXPERIMENT_DISMISSED` command does not record it — it refers to
+    it — so for that command the ledger must already carry the event.
+    """
+    from pls.state_machine import GuardRejected
+
+    case_id = seed_case(db)
+    with pytest.raises(GuardRejected) as raised:
+        execute_trigger(
+            db,
+            TriggerCommand(
+                trigger_id="PRE_EXPERIMENT_DISMISSED",
+                actor_type="user",
+                idempotency_key="cite-1",
+                case_id=case_id,
+                expected_case_version=1,
+                payload=dismissal_payload(ground="RELEVANCE_LOST"),
+            ),
+        )
+    assert "no such event is recorded" in str(raised.value)
+    assert (
+        count(db, "SELECT count(*) FROM pre_experiment_dismissal WHERE case_id = %s", (case_id,))
+        == 0
+    )
+
+    with db.cursor() as cursor:
+        cursor.execute(
+            "INSERT INTO event (id, case_id, type, actor_type, occurred_at)"
+            " VALUES (%s, %s, 'RELEVANCE_LOST', 'user', now())",
+            (uuid7(), case_id),
+        )
+    db.commit()
+
+    result = execute_trigger(
+        db,
+        TriggerCommand(
+            trigger_id="PRE_EXPERIMENT_DISMISSED",
+            actor_type="user",
+            idempotency_key="cite-2",
+            case_id=case_id,
+            expected_case_version=1,
+            payload=dismissal_payload(ground="RELEVANCE_LOST"),
+        ),
+    )
+    assert result.rule_id == "R03"
+
+
+def test_a_missing_fact_is_named_rather_than_reported_as_no_rule(
+    db: psycopg.Connection,
+) -> None:
+    """R54 is covered by `03`; what is missing is the return state, not the row.
+
+    `03 v2.2` §9 строка 6 qualifies the rule as a return before Planning, and
+    the recorded return state of a pause has no canonical source until TB-10.
+    The context default — no return state — would silently read as "not such a
+    return" and the command would be refused as if `03` had no row for it.
+    """
+    case_id = seed_case(db, state="PAUSED_USER")
+    with pytest.raises(ContextUnavailable) as raised:
+        execute_trigger(
+            db,
+            TriggerCommand(
+                trigger_id="RELEVANCE_LOST",
+                actor_type="user",
+                idempotency_key="pause-1",
+                case_id=case_id,
+                expected_case_version=1,
+                payload=dismissal_payload(ground="RELEVANCE_LOST"),
+            ),
+        )
+    message = str(raised.value)
+    assert "R54" in message and "return_state" in message and "TB-10" in message
+    assert count(db, "SELECT count(*) FROM command_receipt WHERE case_id = %s", (case_id,)) == 0

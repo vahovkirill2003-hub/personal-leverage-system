@@ -62,7 +62,7 @@ from pls.state_machine import (
 )
 from pls.state_machine.context import ResolutionContext
 from pls.state_machine.resolver import NoRuleApplies, Resolution, resolve
-from pls.state_machine.rules import RULES_BY_ID, OutcomeKind, Rule
+from pls.state_machine.rules import RULE_CATALOG, RULES_BY_ID, OutcomeKind, Rule
 from pls.state_machine.triggers import trigger
 
 __all__ = [
@@ -120,6 +120,17 @@ class CaseDismissed(TransitionRejected):
 
 class GuardUnavailable(TransitionRejected):
     """A guard the rule demands has no implementation yet; it is not assumed."""
+
+
+class ContextUnavailable(TransitionRejected):
+    """No rule resolved, and a candidate was ruled out by a fact nobody can read yet.
+
+    Without this, such a command is refused as `NoRuleApplies` — true in the
+    letter and misleading in substance: it says no row of `03` covers the
+    command, when a row does cover it and the fact that would select it has no
+    canonical source. The two call for different work, so they are different
+    refusals, and this one names the field and the task that owns it.
+    """
 
 
 @dataclass(frozen=True)
@@ -521,11 +532,37 @@ UNAVAILABLE_CONTEXT = {
 }
 
 
+def _candidates_ruled_out_by_unavailable_context(
+    state: str, trigger_id: str
+) -> tuple[tuple[str, str], ...]:
+    """Rules covering this (state, trigger) whose qualifier reads an absent fact.
+
+    Consulted only after the resolver has already found nothing, so it never
+    decides a route — it only explains a refusal that has already happened.
+    """
+    ruled_out: list[tuple[str, str]] = []
+    for rule in RULE_CATALOG:
+        if trigger_id not in rule.triggers or state not in rule.source_states:
+            continue
+        for field in rule.qualifier.reads:
+            if field in UNAVAILABLE_CONTEXT:
+                ruled_out.append((rule.id, field))
+    return tuple(ruled_out)
+
+
 # --- guards (§3.3 шаг 6) ---------------------------------------------------
 
 GuardVerdict = tuple[bool, str]
+
+#: Guards and preconditions receive the whole command, not only its payload.
+#: A guard may have to know *what is being commanded* and not merely what the
+#: caller said about it: `G27` admits the ground "relevance lost" on a recorded
+#: loss, and the command that records the loss is itself such a record. Handing
+#: the payload alone would leave that case undecidable without inventing a
+#: payload field for it, which is exactly the caller-proposed discriminator
+#: `03 v2.1` §9.1 п. 4 refuses.
 GuardImplementation = Callable[
-    [psycopg.Cursor, CaseFacts, ResolutionContext, Mapping[str, object]], GuardVerdict
+    [psycopg.Cursor, CaseFacts, ResolutionContext, "TriggerCommand"], GuardVerdict
 ]
 
 
@@ -533,7 +570,7 @@ def _guard_g27(
     cursor: psycopg.Cursor,
     facts: CaseFacts,
     context: ResolutionContext,
-    payload: Mapping[str, object],
+    command: TriggerCommand,
 ) -> GuardVerdict:
     """`G27_PRE_EXPERIMENT_DISMISSIBLE` as `03 v2.2` §5 defines it.
 
@@ -545,17 +582,36 @@ def _guard_g27(
     if context.planning_entered:
         return False, "Experiment Planning has begun; the entry is no longer dismissible"
 
-    ground = payload.get("ground")
+    ground = command.payload.get("ground")
     if ground not in DISMISSAL_GROUNDS:
         return False, f"{ground!r} is not one of the grounds `03 v2.2` §5 admits"
 
-    if ground == "RELEVANCE_LOST" and not _exists_relevance_lost(cursor, facts.case_id):
+    if ground == "RELEVANCE_LOST" and not _relevance_loss_established(
+        cursor, facts.case_id, command
+    ):
         return False, "the ground is a lost relevance, but no such event is recorded"
 
     return True, f"ground {ground} holds and Experiment Planning has not begun"
 
 
-def _exists_relevance_lost(cursor: psycopg.Cursor, case_id: UUID) -> bool:
+def _relevance_loss_established(
+    cursor: psycopg.Cursor, case_id: UUID, command: TriggerCommand
+) -> bool:
+    """Is the relevance of this case lost, as a fact of the case?
+
+    Two ways, and the second is not a relaxation of the first. A dismissal that
+    *cites* an earlier loss must find it in the ledger. A command that **is** the
+    `RELEVANCE_LOST` trigger is the record of that loss — `17 v0.4` §1.2 gives
+    `RecordRelevanceOutcome` the event and the disposition together — so
+    demanding a prior event would demand that the loss be recorded before the
+    command that records it, and R63 (`03 v2.2` §9 строка 15) would be
+    unreachable by construction.
+
+    What this does not do is let the caller assert the ground: the trigger is a
+    registry identifier checked before anything is read, not a payload field.
+    """
+    if command.trigger_id == "RELEVANCE_LOST":
+        return True
     return bool(
         _scalar(
             cursor,
@@ -569,7 +625,7 @@ def _guard_g26(
     cursor: psycopg.Cursor,
     facts: CaseFacts,
     context: ResolutionContext,
-    payload: Mapping[str, object],
+    command: TriggerCommand,
 ) -> GuardVerdict:
     """`G26_LATE_EVIDENCE_ONLY` as `03 v2.2` §5 defines it.
 
@@ -626,7 +682,7 @@ def evaluate_guards(
     rule: Rule,
     facts: CaseFacts,
     context: ResolutionContext,
-    payload: Mapping[str, object],
+    command: TriggerCommand,
 ) -> tuple[GuardOutcome, ...]:
     """Evaluate the guards the resolved rule demands, and only those.
 
@@ -651,7 +707,7 @@ def evaluate_guards(
                 raise GuardUnavailable(
                     f"{rule.id} demands {guard_id}, whose verdict is owned by {owner}"
                 )
-            passed, reason = implementation(cursor, facts, context, payload)
+            passed, reason = implementation(cursor, facts, context, command)
             outcomes.append(
                 GuardOutcome(
                     guard_id=guard_id,
@@ -669,7 +725,7 @@ def evaluate_guards(
 # --- preconditions: the conditions `03` states in prose ---------------------
 
 Precondition = Callable[
-    [psycopg.Cursor, CaseFacts, ResolutionContext, Mapping[str, object]], GuardVerdict
+    [psycopg.Cursor, CaseFacts, ResolutionContext, "TriggerCommand"], GuardVerdict
 ]
 
 
@@ -677,7 +733,7 @@ def _no_action_expense_or_obligation(
     cursor: psycopg.Cursor,
     facts: CaseFacts,
     context: ResolutionContext,
-    payload: Mapping[str, object],
+    command: TriggerCommand,
 ) -> GuardVerdict:
     """`03 v2.2` §7: the dismissal record asserts all three absences.
 
@@ -702,7 +758,7 @@ def _confirmation_present_when_the_ground_is_kirill(
     cursor: psycopg.Cursor,
     facts: CaseFacts,
     context: ResolutionContext,
-    payload: Mapping[str, object],
+    command: TriggerCommand,
 ) -> GuardVerdict:
     """Кирилл's own decision needs Кирилл's own confirmation.
 
@@ -712,8 +768,8 @@ def _confirmation_present_when_the_ground_is_kirill(
     been raised by the user — an id that points at nothing, or at another case's
     event, is not a confirmation.
     """
-    ground = payload.get("ground")
-    confirmation = payload.get("user_confirmation_event_id")
+    ground = command.payload.get("ground")
+    confirmation = command.payload.get("user_confirmation_event_id")
     suspended = context.preparation_suspended
     required = ground == GROUND_REQUIRING_CONFIRMATION or suspended
 
@@ -741,7 +797,7 @@ def _slot_is_free_for_a_new_case(
     cursor: psycopg.Cursor,
     facts: CaseFacts | None,
     context: ResolutionContext,
-    payload: Mapping[str, object],
+    command: TriggerCommand,
 ) -> GuardVerdict:
     """`03 v2.2` §5 `G01_SCOPE`, the half that is decidable without a case row.
 
@@ -794,6 +850,14 @@ CLOSED_RULE_REASONS: dict[str, str] = {
         " a partial execution reported as a success. Blocked pending a schema"
         " decision; the authorisation side is already decidable"
         " (`expense_authority`)"
+    ),
+    "R54": (
+        "`03 v2.2` §9 строка 6 qualifies the row as a return to `INTAKE`,"
+        " `CLARIFICATION` or `FACT_UNKNOWN_MAPPING` before Planning, so the rule"
+        " cannot be resolved without the recorded return state of the pause."
+        " That fact has no canonical source yet — it is TB-10's `PAUSED_USER`"
+        " record — and the commit itself is the same non-transition commit R63"
+        " already runs"
     ),
     "R78": (
         "`03 v2.2` §16.1 строка 2 requires the late response to be registered"
@@ -851,7 +915,15 @@ def _write_dismissal(
         cursor,
         EventRecord(
             id=ids["event"],
-            type="PRE_EXPERIMENT_DISMISSED",
+            # The event is the one being recorded, not the disposition it leads
+            # to. For R03, R05, R07 and R69 the trigger *is*
+            # `PRE_EXPERIMENT_DISMISSED`; for R63 it is `RELEVANCE_LOST`, and
+            # `17 v0.4` §1.2 writes that event together with the disposition.
+            # Stamping the disposition on both would lose the relevance loss —
+            # the very fact `G27` reads back — and report an event that did not
+            # happen. The disposition is carried by the `pre_experiment_dismissal`
+            # row below, which is the canonical mark (§3.4).
+            type=command.trigger_id,
             actor_type=command.actor_type,
             case_id=facts.case_id,
             actor_id=command.actor_id,
@@ -1146,6 +1218,7 @@ RULE_CONTRACTS: dict[str, RuleContract] = {
     "R03": _DISMISSAL_CONTRACT,
     "R05": _DISMISSAL_CONTRACT,
     "R07": _DISMISSAL_CONTRACT,
+    "R63": _DISMISSAL_CONTRACT,
     "R69": _DISMISSAL_CONTRACT,
     "R77": RuleContract(
         schema=LATE_EVIDENCE_SCHEMA,
@@ -1358,6 +1431,15 @@ def _execute(
                 f"case {facts.case_id} is terminal; only late evidence or a linked case"
                 " remain (`03 v2.2` §11)"
             ) from None
+        missing = _candidates_ruled_out_by_unavailable_context(
+            facts.current_state, command.trigger_id
+        )
+        if missing:
+            raise ContextUnavailable(
+                f"{', '.join(rule_id for rule_id, _ in missing)} cover"
+                f" {command.trigger_id} in {facts.current_state}, but selecting one needs "
+                + "; ".join(f"{field} ({UNAVAILABLE_CONTEXT[field]})" for _, field in missing)
+            ) from None
         raise
 
     rule = resolution.rule
@@ -1418,12 +1500,12 @@ def _run(
             diagnostic_hold=False,
             reason_event_id=None,
         )
-        outcomes = evaluate_guards(cursor, rule, seed, context, command.payload)
-        _verify_preconditions(cursor, contract, seed, context, command.payload, rule)
+        outcomes = evaluate_guards(cursor, rule, seed, context, command)
+        _verify_preconditions(cursor, contract, seed, context, command, rule)
     else:
         moment = _now(cursor)
-        outcomes = evaluate_guards(cursor, rule, facts, context, command.payload)
-        _verify_preconditions(cursor, contract, facts, context, command.payload, rule)
+        outcomes = evaluate_guards(cursor, rule, facts, context, command)
+        _verify_preconditions(cursor, contract, facts, context, command, rule)
 
     # Everything is verified; from here the command will either write all of its
     # effects or none. The receipt goes first so that a concurrent duplicate
@@ -1455,10 +1537,10 @@ def _verify_preconditions(
     contract: RuleContract,
     facts: CaseFacts,
     context: ResolutionContext,
-    payload: Mapping[str, object],
+    command: TriggerCommand,
     rule: Rule,
 ) -> None:
     for name, precondition in contract.preconditions:
-        passed, reason = precondition(cursor, facts, context, payload)
+        passed, reason = precondition(cursor, facts, context, command)
         if not passed:
             raise PreconditionFailed(f"{rule.id}: {name} does not hold — {reason}")
