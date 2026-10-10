@@ -860,9 +860,21 @@ CLOSED_RULE_REASONS: dict[str, str] = {
         " already runs"
     ),
     "R78": (
-        "`03 v2.2` §16.1 строка 2 requires the late response to be registered"
-        " first (R77) and the launch of the new case confirmed; the ordering"
-        " check and the confirmation belong to TB-09's authority contour"
+        "`03 v2.2` §16.1 строка 2 requires the launch of the new case to be"
+        " confirmed by Кирилл, and in the accepted model a confirmation is a"
+        " `consent` created by consuming a `decision_intent` — `17 v0.4` §4,"
+        " `14 v0.4` §3.5 — not a user event of the right shape. `kind` already"
+        " admits 'linked_case', so the model names this decision; what is"
+        " missing is the mechanism that issues and CAS-consumes the intent"
+        " (TB-09, command `ConsumeDecisionIntent` of §1.2) and, for this kind,"
+        " any accepted definition of what binds the consent to *this* launch:"
+        " `subject_refs` content, the subject of `content_hash`, and"
+        " `consent.revision_id` (NOT NULL) for a case that does not exist yet"
+        " are unspecified. Checking only that an event belongs to the case and"
+        " was raised by the user accepts a consent given to another decision."
+        " The command must also name the particular `late_evidence` row it acts"
+        " on and keep that reference in its outcome: the row's mere existence"
+        " is not the response this launch is justified by"
     ),
 }
 

@@ -1760,3 +1760,76 @@ def test_a_missing_fact_is_named_rather_than_reported_as_no_rule(
     message = str(raised.value)
     assert "R54" in message and "return_state" in message and "TB-10" in message
     assert count(db, "SELECT count(*) FROM command_receipt WHERE case_id = %s", (case_id,)) == 0
+
+
+# --- the linked-case commit stays closed, and says on what (§3.6, R78) -----
+
+
+def test_a_linked_case_is_refused_and_writes_nothing(db: psycopg.Connection) -> None:
+    """R78 is the only rule of §3.6, and it has no contract here.
+
+    It was briefly given one, on a reading of `03 v2.2` §16.1 строка 2 that took
+    "требуется подтверждение Кирилла" to mean a user event of this case. That is
+    not the accepted model of a confirmation, and the reading was loose enough
+    to accept a user event recorded for some other decision entirely: `case_id`
+    and `actor_type` say who acted and on which case, never what they agreed to.
+
+    What is checked here is that the route is refused outright and that the
+    refusal writes nothing — no case, no slot, no link, and no receipt a repeat
+    could replay — and that the refusal names what it is waiting for.
+    """
+    old_case = seed_case(db, state="CLOSED_NOT_COUNTED", terminal=True)
+    execute_trigger(
+        db,
+        TriggerCommand(
+            trigger_id="LATE_EXTERNAL_RESPONSE_RECEIVED",
+            actor_type="system",
+            idempotency_key="lc-late",
+            case_id=old_case,
+            expected_case_version=1,
+            payload=late_evidence_payload(),
+        ),
+    )
+    # A user event of this very case — the shape the withdrawn check accepted.
+    unrelated_decision = uuid7()
+    with db.cursor() as cursor:
+        cursor.execute(
+            "INSERT INTO event (id, case_id, type, actor_type, occurred_at)"
+            " VALUES (%s, %s, 'USER_DEFERRED', 'user', now())",
+            (unrelated_decision, old_case),
+        )
+    db.commit()
+
+    cases_before = count(db, "SELECT count(*) FROM case_record", ())
+    links_before = count(db, "SELECT count(*) FROM linked_case", ())
+
+    with pytest.raises(RuleNotExecutable) as raised:
+        execute_trigger(
+            db,
+            TriggerCommand(
+                trigger_id="TR_LATE_RESPONSE_REQUIRES_NEW_CASE",
+                actor_type="user",
+                idempotency_key="lc-1",
+                case_id=old_case,
+                expected_case_version=1,
+                payload={"user_confirmation_event_id": unrelated_decision},
+            ),
+        )
+
+    reason = str(raised.value)
+    assert "decision_intent" in reason and "TB-09" in reason
+    assert "late_evidence" in reason
+
+    assert count(db, "SELECT count(*) FROM case_record", ()) == cases_before
+    assert count(db, "SELECT count(*) FROM linked_case", ()) == links_before
+    assert (
+        count(db, "SELECT count(*) FROM command_receipt WHERE idempotency_key = %s", ("lc-1",)) == 0
+    )
+    # The old case is not disturbed by the refusal either.
+    with db.cursor() as cursor:
+        facts = load_case_facts(cursor, old_case, lock=False)
+    assert (facts.current_state, facts.current_status, facts.case_version) == (
+        "CLOSED_NOT_COUNTED",
+        "CLOSED_NOT_COUNTED",
+        1,
+    )
