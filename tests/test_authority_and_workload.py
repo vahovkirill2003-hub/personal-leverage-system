@@ -712,3 +712,52 @@ def _count(db: psycopg.Connection, table: str, consent_id: UUID) -> int:
     return db.execute(  # type: ignore[index]
         f"SELECT count(*) FROM {table} WHERE consent_id = %s", (consent_id,)
     ).fetchone()[0]
+
+
+def test_one_confirmation_grounds_one_grant(db: psycopg.Connection) -> None:
+    """T06: a repeat of the same input creates no second domain effect.
+
+    The consent is the key, because `17 v0.6` §4 makes a changed parameter a
+    new cycle — a new intent and a new consent — so two grants on one
+    confirmation would be two authorities where one was given.
+    """
+    case_id, revision_id, content_hash = seed_case(db)
+    consent_id = a_consent(db, case_id, revision_id, content_hash)
+
+    first = a_grant(db, consent_id)
+    again = a_grant(db, consent_id)
+
+    assert again.grant_id == first.grant_id
+    assert again.replayed and not first.replayed
+    assert _count(db, "authority_grant", consent_id) == 1
+
+
+def test_a_second_grant_with_another_scope_is_a_conflict(db: psycopg.Connection) -> None:
+    """Not a repeat: the same confirmation cannot grow a second, wider authority.
+
+    Only a free-action consent can show this, because a money scope is already
+    pinned to the intent's own terms — here the two grants differ in
+    `scope_data`, which nothing else constrains.
+    """
+    case_id, revision_id, content_hash = seed_case(db)
+    consent_id = a_consent(
+        db,
+        case_id,
+        revision_id,
+        content_hash,
+        kind="action",
+        amount=None,
+        currency=None,
+        purpose=None,
+    )
+    free = {"scope_amount": None, "scope_currency": None, "scope_purpose": None}
+    first = a_grant(db, consent_id, scope_data={"action": "one"}, **free)
+
+    with pytest.raises(AuthorityRejected, match="already grounds grant"):
+        a_grant(db, consent_id, scope_data={"action": "two"}, **free)
+
+    db.rollback()
+    assert _count(db, "authority_grant", consent_id) == 1
+    assert db.execute(
+        "SELECT scope_data FROM authority_grant WHERE id = %s", (first.grant_id,)
+    ).fetchone()[0] == {"action": "one"}

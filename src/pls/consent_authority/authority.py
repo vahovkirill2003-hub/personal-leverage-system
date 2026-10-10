@@ -86,6 +86,7 @@ class GrantedAuthority:
     scope_currency: str | None
     scope_purpose: str | None
     valid_until: datetime | None
+    replayed: bool = False
 
 
 @dataclass(frozen=True)
@@ -187,6 +188,66 @@ def grant_authority(
                         f" {asked[2]!r}); `17 v0.6` §4 invalidates the cycle on any changed"
                         " parameter instead of widening the grant"
                     )
+
+            # T06 (`22` §1): a repeat creates no second domain effect. The
+            # consent is the key — `17 v0.6` §4 makes a changed parameter a new
+            # cycle, which is a new intent and a new consent, so two grants on
+            # one confirmation would be two authorities where one was given.
+            # An identical repeat therefore returns the grant that exists and a
+            # differing one is a conflict.
+            #
+            # Enforced here and **not** by the database, which is weaker than
+            # the comparable rules: `14 v0.5` §5 п. 16 gives `linked_case` a
+            # UNIQUE on `consent_id` and the schema gives `expense` one, but §3
+            # gives `authority_grant` only `UNIQUE (id, consent_id)`, which is
+            # the composite FK's target and permits a second row. Adding
+            # `UNIQUE (consent_id)` is a schema decision (it would also settle
+            # whether a `PLS-023` batch is one grant or several), so until it is
+            # taken two concurrent first calls can both insert.
+            cursor.execute(
+                """
+                SELECT id, scope_action_ref, scope_data, scope_addressee, scope_amount,
+                       scope_currency, scope_purpose, valid_until
+                FROM authority_grant WHERE consent_id = %s FOR UPDATE
+                """,
+                (consent_id,),
+            )
+            existing = cursor.fetchone()
+            if existing is not None:
+
+                def _amount(value: object) -> Decimal | None:
+                    # `numeric` round-trips as Decimal, but a caller may pass an
+                    # int; comparing 1200 against Decimal('1200.00') as objects
+                    # would call an identical repeat a conflict.
+                    return None if value is None else Decimal(str(value))
+
+                stored = (*existing[1:4], _amount(existing[4]), *existing[5:])
+                asked_scope = (
+                    scope_action_ref,
+                    scope_data,
+                    scope_addressee,
+                    _amount(scope_amount),
+                    scope_currency,
+                    scope_purpose,
+                    valid_until,
+                )
+                if stored != asked_scope:
+                    raise AuthorityRejected(
+                        f"consent {consent_id} already grounds grant {existing[0]} with a"
+                        " different scope; `17 v0.6` §4 makes a changed parameter a new"
+                        " cycle — a new intent and a new consent — not a second grant on"
+                        " the same confirmation"
+                    )
+                return GrantedAuthority(
+                    grant_id=existing[0],
+                    case_id=case_id,
+                    consent_id=consent_id,
+                    scope_amount=scope_amount,
+                    scope_currency=scope_currency,
+                    scope_purpose=scope_purpose,
+                    valid_until=valid_until,
+                    replayed=True,
+                )
 
             grant_id = uuid7()
             cursor.execute(
