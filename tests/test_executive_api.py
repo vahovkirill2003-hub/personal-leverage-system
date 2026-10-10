@@ -2232,3 +2232,50 @@ def test_a_linked_case_is_refused_and_writes_nothing(db: psycopg.Connection) -> 
         "CLOSED_NOT_COUNTED",
         1,
     )
+
+
+def test_requesting_an_expense_is_a_closed_route_for_want_of_the_risk(
+    db: psycopg.Connection,
+) -> None:
+    """R30 stays closed after TB-09, and the reason is narrower than before.
+
+    `03 v2.3` §5 defines `G10_EXPENSE_AUTHORIZED` as the amount, the purpose
+    **and the risk** confirmed individually. TB-09 made the first two decidable
+    from the records — the expense is bound to its grant, the grant's money
+    scope is its consent's intent's terms, `expense.consent_id` is UNIQUE. The
+    risk is not: `decision_intent.shown_risks_ref` is a bare reference, and
+    `14 v0.5` §3.5.1 says in terms that a hash over an unchanged reference
+    string does not protect the document behind it, which is why the subject of
+    `PLS-083` takes every reference as a pair «ссылка + sha256».
+
+    So the refusal has to name the missing digest rather than report a verdict,
+    and nothing may be written on the way to it.
+    """
+    case_id = seed_case(db, state="EXECUTION")
+    # Measured, not assumed: the fixture seeds a genesis event and transition,
+    # so what the refusal must leave untouched is this baseline, not zero.
+    before = (
+        count(db, "SELECT count(*) FROM event WHERE case_id = %s", (case_id,)),
+        count(db, "SELECT count(*) FROM state_transition WHERE case_id = %s", (case_id,)),
+        count(db, "SELECT count(*) FROM command_receipt", ()),
+    )
+
+    with pytest.raises(RuleNotExecutable) as raised:
+        execute_trigger(
+            db,
+            TriggerCommand(
+                trigger_id="EXPENSE_REQUESTED",
+                actor_type="system",
+                idempotency_key="k-expense-closed",
+                case_id=case_id,
+                expected_case_version=1,
+            ),
+        )
+    message = str(raised.value)
+    assert "shown_risks_ref" in message
+    assert "shown_risks_sha256" in message
+    assert (
+        count(db, "SELECT count(*) FROM event WHERE case_id = %s", (case_id,)),
+        count(db, "SELECT count(*) FROM state_transition WHERE case_id = %s", (case_id,)),
+        count(db, "SELECT count(*) FROM command_receipt", ()),
+    ) == before

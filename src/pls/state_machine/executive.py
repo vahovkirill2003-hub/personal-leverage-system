@@ -703,10 +703,11 @@ GUARD_IMPLEMENTATIONS: dict[str, GuardImplementation] = {
     "G27_PRE_EXPERIMENT_DISMISSIBLE": _guard_g27,
 }
 
-#: Which task owns each guard that is not implemented here. `G10` is on this
-#: list on purpose: the negative side of it is decidable (see `expense_authority`),
-#: the positive verdict `03 v2.2` §5 defines — amount, purpose **and risk**
-#: confirmed individually — is the authority engine's.
+#: Which task owns each guard that is not implemented here. `G10` is still on
+#: this list after TB-09: `expense_authority` decides the amount and the purpose
+#: from the records, and the negative side with them, but the risk limb of
+#: `03 v2.3` §5 has no authoritative record to read — see `CLOSED_RULE_REASONS`
+#: for `R30`, which names the missing digest rather than guessing the verdict.
 GUARD_OWNERS = {
     "G01_SCOPE": "TB-07",
     "G02_CLARIFIED": "TB-07",
@@ -955,6 +956,23 @@ class RuleContract:
 #: every rule of the catalogue that is not in `RULE_CONTRACTS`, so a rule can
 #: never be silently half-executed by falling through a dispatch table.
 CLOSED_RULE_REASONS: dict[str, str] = {
+    "R30": (
+        "`03 v2.3` §8 строка 3 demands `G10_EXPENSE_AUTHORIZED`, whose positive"
+        " verdict `03 v2.3` §5 defines as the amount, the purpose **and the risk**"
+        " confirmed individually. TB-09 now carries the first two authoritatively:"
+        " an expense is bound to its grant, the grant's money scope is the money"
+        " its consent's own intent asked about, and `expense.consent_id` is UNIQUE,"
+        " so `expense_authority` decides those terms from the records. The risk"
+        " limb has no authoritative record. The only trace of the risk shown is"
+        " `decision_intent.shown_risks_ref`, a bare reference with no companion"
+        " digest, and `14 v0.5` §3.5.1 settles what that is worth: «Хеш над"
+        " неизменившейся строкой ссылки не защищает документ, подменённый по этой"
+        " ссылке» — which is why the subject of `PLS-083` takes every reference as"
+        " a pair «ссылка + `sha256`». Reading the bare reference as proof that a"
+        " particular risk was confirmed would substitute an available attribute for"
+        " the subject of the confirmation. Closed pending a decision on a"
+        " `shown_risks_sha256` companion column"
+    ),
     "R74": (
         "`03 v2.2` §10.2 строка 4 requires the expense and the linked action to be"
         " blocked and cancelled, and the schema has no representation for it:"
