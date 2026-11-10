@@ -1,11 +1,13 @@
-"""Claiming a timer under a lease (TB-10, timer half, part 1).
+"""Claiming, selecting and firing timers (TB-10, timer half).
 
 `17 v0.6` §1.2 registers `FireTimer` for the scheduler with «claim по lease;
 firing_idempotency_key». This module is the first half of that sentence and
 nothing more: it takes a timer for one scheduler process for the length of a
-lease. It is not a new command; it is the claim step `FireTimer` runs before it
-fires. Firing itself (the event by kind, `status = 'fired'`), the overdue scan
-and the anchor/day-14 guards are later parts of TB-10.
+lease, then the second half — «event по kind таймера» — in the mode `17 v0.6`
+§5 names for a hold: «материализовать событие без перехода». None of this is a
+new command; these are the steps `FireTimer` is made of. Resolving the rule the
+event triggers (R49, R50, R65, R66, R75, R76 …) and taking its transition is the
+executive's job and is not done here; neither are the anchor and day-14 guards.
 
 **One claim, decided by PostgreSQL.** The claim is a single conditional
 `UPDATE ... RETURNING`. Two schedulers racing for the same row serialise on its
@@ -41,12 +43,32 @@ from uuid import UUID
 
 import psycopg
 
+from pls.event_ledger import EventRecord, append_event
+
 __all__ = [
     "DEFAULT_CLAIM_LEASE",
+    "TIMER_EVENTS",
     "TimerClaim",
     "TimerRejected",
     "claim_timer",
+    "due_timers",
+    "fire_claimed_timer",
 ]
+
+#: The event each timer kind materialises, by the trigger names of `03 v2.3`
+#: §§6, 9, 10 that the RuleCatalog binds to `FireTimer`. The kinds are those
+#: `14 v0.5` §3.7 lists. `EXPERIMENT_DEADLINE_REACHED` (R24) is also fired by
+#: `FireTimer`, but §3.7 names no timer kind for it, so none is invented: a timer
+#: of a kind not listed here cannot be fired.
+TIMER_EVENTS: dict[str, str] = {
+    "reminder_24h": "USER_WAIT_24H",
+    "pause_72h": "USER_WAIT_72H",
+    "external_control": "EXTERNAL_CONTROL_DEADLINE_REACHED",
+    "deferred_decision": "DEFERRED_DECISION_DEADLINE_REACHED",
+    "prep_45": "PREPARATION_BUDGET_CHECK",
+    "prep_60": "PREPARATION_LIMIT_REACHED",
+    "day_14": "DAY_14_REACHED",
+}
 
 #: How long a claim protects a timer from a second scheduler. Long enough to
 #: fire one timer in one transaction, short enough that a dead scheduler delays
@@ -110,3 +132,71 @@ def claim_timer(
     if row is None:
         return None
     return TimerClaim(*row)
+
+
+def due_timers(cursor: psycopg.Cursor, *, limit: int = 100) -> list[UUID]:
+    """Ids of the timers a scheduler should try to claim, oldest `due_at` first.
+
+    The overdue scan of `11 v1.1` §15.3 («scheduler сканирует overdue timers»)
+    reads the stored `due_at` and nothing else: no calendar rule, time zone or
+    kind is consulted, so a timer missed while the scheduler was down is found
+    on the first scan after restart, with the deadline it was armed with (T07).
+    A claim whose lease expired is included, for the same reason claim_timer
+    accepts it. The list is a hint, not a reservation: `claim_timer` decides.
+    """
+    if limit <= 0:
+        raise TimerRejected(f"limit must be positive, got {limit}")
+    cursor.execute(
+        """
+        SELECT id FROM timer
+        WHERE due_at <= now()
+          AND (status = 'armed'
+               OR (status = 'claimed'
+                   AND coalesce(last_claim_at + claim_lease <= now(), true)))
+        ORDER BY due_at, id
+        LIMIT %s
+        """,
+        (limit,),
+    )
+    return [row[0] for row in cursor.fetchall()]
+
+
+def fire_claimed_timer(connection: psycopg.Connection, claim: TimerClaim) -> UUID | None:
+    """Mark a claimed timer fired and append its event, in one transaction.
+
+    Returns the event's id, or `None` when the claim is no longer this caller's —
+    another scheduler re-claimed it after the lease ran out, or it was already
+    fired or cancelled. The guard is `last_claim_at` equal to the claim's own
+    instant, so a stale claim cannot fire a timer that someone else now holds.
+    `status` goes `claimed` → `fired` once, so the timer's event is appended at
+    most once; `firing_idempotency_key` names that once (`14 v0.5` §4) and is
+    the event's `actor_id`. The event occurred at the stored `due_at` — the
+    deadline is what happened — and is recorded now, so a late firing after an
+    outage neither moves the deadline nor hides that it was late.
+    """
+    event_type = TIMER_EVENTS.get(claim.kind)
+    if event_type is None:
+        raise TimerRejected(
+            f"timer kind {claim.kind!r} has no event; known kinds: " + ", ".join(TIMER_EVENTS)
+        )
+    with connection.transaction():
+        with connection.cursor() as cursor:
+            cursor.execute(
+                """
+                UPDATE timer SET status = 'fired'
+                WHERE id = %s AND status = 'claimed' AND last_claim_at = %s
+                """,
+                (claim.timer_id, claim.claimed_at),
+            )
+            if cursor.rowcount != 1:
+                return None
+            return append_event(
+                cursor,
+                EventRecord(
+                    type=event_type,
+                    actor_type="timer",
+                    case_id=claim.case_id,
+                    actor_id=claim.firing_idempotency_key,
+                    occurred_at=claim.due_at,
+                ),
+            )

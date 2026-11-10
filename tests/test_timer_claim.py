@@ -14,6 +14,7 @@ from __future__ import annotations
 import os
 import time
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from datetime import timedelta
 from threading import Barrier
 from uuid import UUID
@@ -22,7 +23,12 @@ import psycopg
 import pytest
 
 from pls.ids import uuid7
-from pls.time_budget.timers import TimerRejected, claim_timer
+from pls.time_budget.timers import (
+    TimerRejected,
+    claim_timer,
+    due_timers,
+    fire_claimed_timer,
+)
 
 TEST_DATABASE_URL = os.environ.get("PLS_TEST_DATABASE_URL", "")
 
@@ -50,6 +56,7 @@ def seed_timer(
     claimed_ago: timedelta | None = None,
     lease: timedelta | None = None,
     commit: bool = True,
+    kind: str = "reminder_24h",
 ) -> UUID:
     case_id = uuid7()
     db.execute(
@@ -61,9 +68,9 @@ def seed_timer(
     db.execute(
         "INSERT INTO timer (id, case_id, kind, due_at, status, last_claim_at, claim_lease,"
         " firing_idempotency_key)"
-        " VALUES (%s, %s, 'reminder_24h', now() + %s, %s,"
+        " VALUES (%s, %s, %s, now() + %s, %s,"
         " now() - %s::interval, %s, %s)",
-        (timer_id, case_id, due_in, status, claimed_ago, lease, f"synthetic:{timer_id}"),
+        (timer_id, case_id, kind, due_in, status, claimed_ago, lease, f"synthetic:{timer_id}"),
     )
     if commit:
         db.commit()
@@ -209,3 +216,92 @@ def test_four_concurrent_claimers_produce_one_claim(migrated_database: str) -> N
         results = list(pool.map(attempt, range(4)))
 
     assert results.count(True) == 1
+
+
+# --- part 2: the overdue scan and the firing --------------------------------
+
+
+def test_the_scan_reads_only_the_stored_due_at(db: psycopg.Connection) -> None:
+    """Due armed and lapsed claims are found, oldest first; nothing else is."""
+    late = seed_timer(db, due_in=timedelta(days=-3))
+    lapsed = seed_timer(db, status="claimed", claimed_ago=timedelta(minutes=3), lease=LEASE)
+    recent = seed_timer(db, due_in=timedelta(seconds=-1))
+    excluded = {
+        seed_timer(db, due_in=timedelta(minutes=5)),
+        seed_timer(db, status="fired"),
+        seed_timer(db, status="cancelled"),
+        seed_timer(db, status="claimed", claimed_ago=timedelta(minutes=1), lease=LEASE),
+    }
+    with db.cursor() as cursor:
+        found = due_timers(cursor, limit=1000)
+    ours = [timer_id for timer_id in found if timer_id in {late, lapsed, recent} | excluded]
+    assert ours == [late, lapsed, recent]
+
+
+def test_the_scan_honours_its_limit(db: psycopg.Connection) -> None:
+    seed_timer(db)
+    seed_timer(db)
+    with db.cursor() as cursor:
+        assert len(due_timers(cursor, limit=1)) == 1
+        with pytest.raises(TimerRejected):
+            due_timers(cursor, limit=0)
+
+
+def _events(db: psycopg.Connection, timer_id: UUID) -> list[tuple[object, ...]]:
+    return db.execute(
+        "SELECT e.type, e.actor_type, e.case_id, e.occurred_at, t.due_at, t.case_id"
+        " FROM event e JOIN timer t ON e.actor_id = t.firing_idempotency_key"
+        " WHERE t.id = %s",
+        (timer_id,),
+    ).fetchall()
+
+
+def test_a_missed_deadline_fires_once_with_its_own_due_at(db: psycopg.Connection) -> None:
+    """Three days down: the event still occurred at the deadline (T07)."""
+    timer_id = seed_timer(db, due_in=timedelta(days=-3), kind="day_14")
+    claim = claim_timer(db, timer_id)
+    assert claim is not None
+    event_id = fire_claimed_timer(db, claim)
+    assert event_id is not None
+    [(event_type, actor_type, case_id, occurred_at, due_at, timer_case)] = _events(db, timer_id)
+    assert (event_type, actor_type, case_id) == ("DAY_14_REACHED", "timer", timer_case)
+    assert occurred_at == due_at == claim.due_at
+    assert db.execute("SELECT status FROM timer WHERE id = %s", (timer_id,)).fetchone() == (
+        "fired",
+    )
+    assert fire_claimed_timer(db, claim) is None
+    assert claim_timer(db, timer_id) is None
+    assert len(_events(db, timer_id)) == 1
+
+
+def test_a_stale_claim_cannot_fire(db: psycopg.Connection) -> None:
+    """Re-claimed after the lease ran out: only the new holder fires."""
+    timer_id = seed_timer(db)
+    claim = claim_timer(db, timer_id)
+    assert claim is not None
+    stale = replace(claim, claimed_at=claim.claimed_at - timedelta(minutes=5))
+    assert fire_claimed_timer(db, stale) is None
+    assert _events(db, timer_id) == []
+    assert fire_claimed_timer(db, claim) is not None
+
+
+def test_a_kind_without_an_event_is_refused(db: psycopg.Connection) -> None:
+    claim = claim_timer(db, seed_timer(db, kind="synthetic_unknown"))
+    assert claim is not None
+    with pytest.raises(TimerRejected):
+        fire_claimed_timer(db, claim)
+
+
+def test_the_scheduler_role_can_scan_claim_and_fire(db: psycopg.Connection) -> None:
+    """`14 v0.5` §12: SELECT/UPDATE `timer` and INSERT of the firing event."""
+    timer_id = seed_timer(db, kind="prep_60")
+    db.execute("SET ROLE pls_scheduler")
+    try:
+        with db.cursor() as cursor:
+            assert timer_id in due_timers(cursor, limit=1000)
+        claim = claim_timer(db, timer_id)
+        assert claim is not None
+        assert fire_claimed_timer(db, claim) is not None
+    finally:
+        db.execute("RESET ROLE")
+    assert [row[0] for row in _events(db, timer_id)] == ["PREPARATION_LIMIT_REACHED"]
