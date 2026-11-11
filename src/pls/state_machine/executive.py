@@ -64,6 +64,7 @@ from pls.state_machine.context import ResolutionContext
 from pls.state_machine.resolver import NoRuleApplies, Resolution, resolve
 from pls.state_machine.rules import RULE_CATALOG, RULES_BY_ID, OutcomeKind, Rule
 from pls.state_machine.triggers import trigger
+from pls.time_budget.timers import within_timebox
 
 __all__ = [
     "CaseDismissed",
@@ -698,9 +699,49 @@ def _guard_g26(
     return True, f"case terminal since {facts.terminal_locked_at.isoformat()}"
 
 
+def _guard_g20(
+    cursor: psycopg.Cursor,
+    facts: CaseFacts,
+    context: ResolutionContext,
+    command: TriggerCommand,
+) -> GuardVerdict:
+    """`G20_WITHIN_TIMEBOX`: the synchronous day-14 guard, on the DB clock."""
+    return within_timebox(cursor, facts.case_id)
+
+
+def _guard_g28(
+    cursor: psycopg.Cursor,
+    facts: CaseFacts,
+    context: ResolutionContext,
+    command: TriggerCommand,
+) -> GuardVerdict:
+    """`G28_EXPERIMENT_STARTABLE` (`03 v2.3` §5), read from the records.
+
+    «Это первый `USER_ACCEPTED`, который разрешает первый переход данного
+    кейса в `EXECUTION`; `experiment_started_at` ранее не установлен.» Both
+    clauses are facts of the ledger, not of the command: no anchor row, and no
+    `state_transition` into `EXECUTION` ever. The anchor's set-once rule makes a
+    second start impossible anyway; the guard refuses it before the bundle is
+    computed, so the refusal is a verdict and not a constraint error.
+    """
+    if _exists(cursor, "experiment_anchor", facts.case_id):
+        return False, "experiment_started_at is already set"
+    entered = _scalar(
+        cursor,
+        "SELECT EXISTS (SELECT 1 FROM state_transition"
+        " WHERE case_id = %s AND to_state = 'EXECUTION')",
+        (facts.case_id,),
+    )
+    if entered:
+        return False, "the case has entered EXECUTION before"
+    return True, "no anchor and no earlier transition into EXECUTION"
+
+
 GUARD_IMPLEMENTATIONS: dict[str, GuardImplementation] = {
+    "G20_WITHIN_TIMEBOX": _guard_g20,
     "G26_LATE_EVIDENCE_ONLY": _guard_g26,
     "G27_PRE_EXPERIMENT_DISMISSIBLE": _guard_g27,
+    "G28_EXPERIMENT_STARTABLE": _guard_g28,
 }
 
 #: Which task owns each guard that is not implemented here. `G10` is still on
@@ -728,11 +769,9 @@ GUARD_OWNERS = {
     "G17_DECISION_UPDATE_COMPLETE": "TB-08",
     "G18_COUNTED": "TB-08",
     "G19_NO_OUTSTANDING_OBLIGATIONS": "TB-09",
-    "G20_WITHIN_TIMEBOX": "TB-10",
     "G21_REVIEW_RESOLVED": "TB-08",
     "G22_STOP_JUSTIFIED": "TB-08",
     "G25_INITIAL_REJECTION_ONLY": "TB-08",
-    "G28_EXPERIMENT_STARTABLE": "TB-10",
 }
 
 
