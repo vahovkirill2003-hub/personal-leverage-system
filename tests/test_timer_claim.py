@@ -17,6 +17,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import timedelta
 from threading import Barrier
+from types import SimpleNamespace
 from uuid import UUID
 
 import psycopg
@@ -25,9 +26,11 @@ import pytest
 from pls.ids import uuid7
 from pls.time_budget.timers import (
     TimerRejected,
+    arm_day_14_timer,
     claim_timer,
     due_timers,
     fire_claimed_timer,
+    within_timebox,
 )
 
 TEST_DATABASE_URL = os.environ.get("PLS_TEST_DATABASE_URL", "")
@@ -305,3 +308,127 @@ def test_the_scheduler_role_can_scan_claim_and_fire(db: psycopg.Connection) -> N
     finally:
         db.execute("RESET ROLE")
     assert [row[0] for row in _events(db, timer_id)] == ["PREPARATION_LIMIT_REACHED"]
+
+
+# --- part 3: day 14, from the set-once anchor --------------------------------
+
+
+def seed_anchor(
+    db: psycopg.Connection,
+    *,
+    started_ago: timedelta,
+    planned_in: timedelta,
+    absolute_in: timedelta,
+    commit: bool = True,
+) -> UUID:
+    case_id = uuid7()
+    db.execute(
+        "INSERT INTO case_record (id, current_state, case_version, depth_level, timezone)"
+        " VALUES (%s, 'EXECUTION', 1, 'std', 'UTC')",
+        (case_id,),
+    )
+    db.execute(
+        "INSERT INTO experiment_anchor (case_id, experiment_started_at, accepted_duration_days,"
+        " planned_deadline_at, absolute_deadline_at)"
+        " VALUES (%s, now() - %s, 7, now() + %s, now() + %s)",
+        (case_id, started_ago, planned_in, absolute_in),
+    )
+    if commit:
+        db.commit()
+    return case_id
+
+
+def test_the_timebox_holds_until_the_nearest_bound(db: psycopg.Connection) -> None:
+    open_case = seed_anchor(
+        db,
+        started_ago=timedelta(days=2),
+        planned_in=timedelta(days=5),
+        absolute_in=timedelta(days=5),
+    )
+    planned_passed = seed_anchor(
+        db,
+        started_ago=timedelta(days=5),
+        planned_in=timedelta(minutes=-1),
+        absolute_in=timedelta(days=5),
+    )
+    absolute_passed = seed_anchor(
+        db,
+        started_ago=timedelta(days=13),
+        planned_in=timedelta(minutes=-2),
+        absolute_in=timedelta(minutes=-1),
+    )
+    with db.cursor() as cursor:
+        assert within_timebox(cursor, open_case)[0] is True
+        assert within_timebox(cursor, planned_passed)[0] is False
+        assert within_timebox(cursor, absolute_passed)[0] is False
+        assert within_timebox(cursor, uuid7()) == (
+            False,
+            "no experiment_anchor: the experiment has not started",
+        )
+
+
+def test_the_deadline_instant_is_outside_the_timebox(db: psycopg.Connection) -> None:
+    """Seeded and checked in one transaction, so both read the same `now()`."""
+    case_id = seed_anchor(
+        db,
+        started_ago=timedelta(days=14),
+        planned_in=timedelta(0),
+        absolute_in=timedelta(0),
+        commit=False,
+    )
+    with db.cursor() as cursor:
+        assert within_timebox(cursor, case_id)[0] is False
+
+
+def test_g20_is_the_timebox_guard_on_the_database_clock(db: psycopg.Connection) -> None:
+    from pls.state_machine.executive import GUARD_IMPLEMENTATIONS, GUARD_OWNERS
+
+    assert "G20_WITHIN_TIMEBOX" not in GUARD_OWNERS
+    guard = GUARD_IMPLEMENTATIONS["G20_WITHIN_TIMEBOX"]
+    past = seed_anchor(
+        db,
+        started_ago=timedelta(days=15),
+        planned_in=timedelta(days=-2),
+        absolute_in=timedelta(days=-1),
+    )
+    with db.cursor() as cursor:
+        assert guard(cursor, SimpleNamespace(case_id=past), None, None)[0] is False
+
+
+def test_the_day_14_timer_is_armed_once_at_the_stored_deadline(db: psycopg.Connection) -> None:
+    case_id = seed_anchor(
+        db,
+        started_ago=timedelta(days=1),
+        planned_in=timedelta(days=6),
+        absolute_in=timedelta(days=13),
+    )
+    timer_id = arm_day_14_timer(db, case_id)
+    assert timer_id is not None
+    assert arm_day_14_timer(db, case_id) is None
+    rows = db.execute(
+        "SELECT t.kind, t.due_at = a.absolute_deadline_at FROM timer t"
+        " JOIN experiment_anchor a USING (case_id) WHERE t.case_id = %s",
+        (case_id,),
+    ).fetchall()
+    assert rows == [("day_14", True)]
+    assert claim_timer(db, timer_id) is None
+
+
+def test_a_case_without_an_anchor_has_no_day_14(db: psycopg.Connection) -> None:
+    with pytest.raises(TimerRejected):
+        arm_day_14_timer(db, uuid7())
+
+
+def test_a_passed_day_14_fires_its_event(db: psycopg.Connection) -> None:
+    """After an outage the deadline fires as stored, and the guard already refuses."""
+    case_id = seed_anchor(
+        db,
+        started_ago=timedelta(days=15),
+        planned_in=timedelta(days=-2),
+        absolute_in=timedelta(days=-1),
+    )
+    timer_id = arm_day_14_timer(db, case_id)
+    claim = claim_timer(db, timer_id)
+    assert claim is not None
+    assert fire_claimed_timer(db, claim) is not None
+    assert [row[0] for row in _events(db, timer_id)] == ["DAY_14_REACHED"]

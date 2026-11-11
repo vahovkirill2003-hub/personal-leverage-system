@@ -64,6 +64,7 @@ from pls.state_machine.context import ResolutionContext
 from pls.state_machine.resolver import NoRuleApplies, Resolution, resolve
 from pls.state_machine.rules import RULE_CATALOG, RULES_BY_ID, OutcomeKind, Rule
 from pls.state_machine.triggers import trigger
+from pls.time_budget.timers import within_timebox
 
 __all__ = [
     "CaseDismissed",
@@ -698,7 +699,18 @@ def _guard_g26(
     return True, f"case terminal since {facts.terminal_locked_at.isoformat()}"
 
 
+def _guard_g20(
+    cursor: psycopg.Cursor,
+    facts: CaseFacts,
+    context: ResolutionContext,
+    command: TriggerCommand,
+) -> GuardVerdict:
+    """`G20_WITHIN_TIMEBOX`: the synchronous day-14 guard, on the DB clock."""
+    return within_timebox(cursor, facts.case_id)
+
+
 GUARD_IMPLEMENTATIONS: dict[str, GuardImplementation] = {
+    "G20_WITHIN_TIMEBOX": _guard_g20,
     "G26_LATE_EVIDENCE_ONLY": _guard_g26,
     "G27_PRE_EXPERIMENT_DISMISSIBLE": _guard_g27,
 }
@@ -728,7 +740,6 @@ GUARD_OWNERS = {
     "G17_DECISION_UPDATE_COMPLETE": "TB-08",
     "G18_COUNTED": "TB-08",
     "G19_NO_OUTSTANDING_OBLIGATIONS": "TB-09",
-    "G20_WITHIN_TIMEBOX": "TB-10",
     "G21_REVIEW_RESOLVED": "TB-08",
     "G22_STOP_JUSTIFIED": "TB-08",
     "G25_INITIAL_REJECTION_ONLY": "TB-08",

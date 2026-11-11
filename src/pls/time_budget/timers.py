@@ -7,7 +7,15 @@ lease, then the second half — «event по kind таймера» — in the mo
 §5 names for a hold: «материализовать событие без перехода». None of this is a
 new command; these are the steps `FireTimer` is made of. Resolving the rule the
 event triggers (R49, R50, R65, R66, R75, R76 …) and taking its transition is the
-executive's job and is not done here; neither are the anchor and day-14 guards.
+executive's job and is not done here.
+
+**Day 14 is held twice.** The `day_14` timer announces the absolute deadline
+(`DAY_14_REACHED`, R75/R76), and `within_timebox` — `G20_WITHIN_TIMEBOX` —
+refuses at the moment of the command, against the database clock, whatever the
+scheduler did. `11 v1.1` §17 строка 6: «startup читает старый `due_at`; action
+guard сравнивает DB time, а не scheduler memory». Both read the set-once
+`experiment_anchor`; neither writes it. Inserting the anchor belongs to the
+`G28` bundle of the executive, which is not here.
 
 **One claim, decided by PostgreSQL.** The claim is a single conditional
 `UPDATE ... RETURNING`. Two schedulers racing for the same row serialise on its
@@ -44,15 +52,18 @@ from uuid import UUID
 import psycopg
 
 from pls.event_ledger import EventRecord, append_event
+from pls.ids import uuid7
 
 __all__ = [
     "DEFAULT_CLAIM_LEASE",
     "TIMER_EVENTS",
     "TimerClaim",
     "TimerRejected",
+    "arm_day_14_timer",
     "claim_timer",
     "due_timers",
     "fire_claimed_timer",
+    "within_timebox",
 ]
 
 #: The event each timer kind materialises, by the trigger names of `03 v2.3`
@@ -200,3 +211,61 @@ def fire_claimed_timer(connection: psycopg.Connection, claim: TimerClaim) -> UUI
                     occurred_at=claim.due_at,
                 ),
             )
+
+
+def arm_day_14_timer(connection: psycopg.Connection, case_id: UUID) -> UUID | None:
+    """Arm the `day_14` timer at the anchor's stored `absolute_deadline_at`.
+
+    Once per case: the key is `{case_id}:day_14` in the UNIQUE
+    `firing_idempotency_key`, so a repeat returns `None` and two racing callers
+    produce one timer. The deadline is copied from `experiment_anchor`, never
+    computed here, so the timer and the guard cannot disagree about it. A case
+    with no anchor has no experiment and no day 14: refused, not defaulted.
+    """
+    timer_id = uuid7()
+    with connection.transaction():
+        with connection.cursor() as cursor:
+            cursor.execute(
+                "SELECT absolute_deadline_at FROM experiment_anchor WHERE case_id = %s",
+                (case_id,),
+            )
+            row = cursor.fetchone()
+            if row is None:
+                raise TimerRejected(f"case {case_id} has no experiment_anchor, so no day 14")
+            cursor.execute(
+                """
+                INSERT INTO timer (id, case_id, kind, due_at, status, firing_idempotency_key)
+                VALUES (%s, %s, 'day_14', %s, 'armed', %s)
+                ON CONFLICT (firing_idempotency_key) DO NOTHING
+                """,
+                (timer_id, case_id, row[0], f"{case_id}:day_14"),
+            )
+            return timer_id if cursor.rowcount == 1 else None
+
+
+def within_timebox(cursor: psycopg.Cursor, case_id: UUID) -> tuple[bool, str]:
+    """`G20_WITHIN_TIMEBOX` (`03 v2.3` §5): the verdict and its reason.
+
+    «Текущему эксперименту менее 14 дней и действие находится внутри принятого
+    срока.» Passes only while the database's `now()` is strictly before every
+    bound the anchor holds: start + 14 days, the accepted (planned) deadline and
+    the absolute deadline. At the deadline itself the timebox is over — that is
+    the instant `DAY_14_REACHED` names. No anchor means no experiment whose
+    timebox could contain the action, so the guard fails closed.
+    """
+    cursor.execute(
+        """
+        SELECT now(),
+               least(experiment_started_at + interval '14 days',
+                     planned_deadline_at, absolute_deadline_at)
+        FROM experiment_anchor WHERE case_id = %s
+        """,
+        (case_id,),
+    )
+    row = cursor.fetchone()
+    if row is None:
+        return False, "no experiment_anchor: the experiment has not started"
+    now, bound = row
+    if now < bound:
+        return True, f"within the timebox until {bound.isoformat()}"
+    return False, f"timebox ended at {bound.isoformat()}"
