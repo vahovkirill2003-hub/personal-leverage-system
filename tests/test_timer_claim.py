@@ -432,3 +432,50 @@ def test_a_passed_day_14_fires_its_event(db: psycopg.Connection) -> None:
     assert claim is not None
     assert fire_claimed_timer(db, claim) is not None
     assert [row[0] for row in _events(db, timer_id)] == ["DAY_14_REACHED"]
+
+
+def test_g28_admits_only_the_first_start(db: psycopg.Connection) -> None:
+    """No anchor and no earlier EXECUTION: startable; either one: not."""
+    from pls.event_ledger import EventRecord, append_event
+    from pls.state_machine.executive import GUARD_IMPLEMENTATIONS, GUARD_OWNERS
+
+    assert "G28_EXPERIMENT_STARTABLE" not in GUARD_OWNERS
+    guard = GUARD_IMPLEMENTATIONS["G28_EXPERIMENT_STARTABLE"]
+
+    def facts(case_id: UUID) -> SimpleNamespace:
+        return SimpleNamespace(case_id=case_id)
+
+    fresh = uuid7()
+    returned = uuid7()
+    for case_id in (fresh, returned):
+        db.execute(
+            "INSERT INTO case_record (id, current_state, case_version, depth_level, timezone)"
+            " VALUES (%s, 'USER_ACCEPTANCE', 2, 'std', 'UTC')",
+            (case_id,),
+        )
+    with db.cursor() as cursor:
+        event_id = append_event(
+            cursor, EventRecord(type="SYNTHETIC_START", actor_type="system", case_id=returned)
+        )
+    db.execute(
+        "INSERT INTO state_transition (id, case_id, event_id, from_state, to_state,"
+        " guard_results_ref, case_version_before, case_version_after)"
+        " VALUES (%s, %s, %s, 'USER_ACCEPTANCE', 'EXECUTION', '[]', 1, 2)",
+        (uuid7(), returned, event_id),
+    )
+    started = seed_anchor(
+        db,
+        started_ago=timedelta(days=1),
+        planned_in=timedelta(days=6),
+        absolute_in=timedelta(days=6),
+    )
+    with db.cursor() as cursor:
+        assert guard(cursor, facts(fresh), None, None)[0] is True
+        assert guard(cursor, facts(returned), None, None) == (
+            False,
+            "the case has entered EXECUTION before",
+        )
+        assert guard(cursor, facts(started), None, None) == (
+            False,
+            "experiment_started_at is already set",
+        )
