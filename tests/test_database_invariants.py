@@ -418,6 +418,19 @@ def test_t04_malicious_worker_is_rejected_by_postgresql(db: psycopg.Connection) 
         )
         for sql, params in attacks:
             rejects(db, sql, params)
+
+        # The slot is a projection whose row `14 v0.5` §3.1 deletes at release.
+        # Without DELETE here the worker cannot finish a dismissal or a terminal
+        # transition; with it, append-only tables remain undeletable.
+        assert db.execute(
+            "SELECT has_table_privilege('pls_worker', 'active_experiment_slot', 'DELETE')"
+        ).fetchone() == (True,)
+        db.execute("DELETE FROM active_experiment_slot")
+        db.execute(
+            "INSERT INTO active_experiment_slot (user_scope, case_id) VALUES ('single-user', %s)",
+            (case_id,),
+        )
+        db.execute("DELETE FROM active_experiment_slot WHERE case_id = %s", (case_id,))
     finally:
         db.execute("RESET ROLE")
 

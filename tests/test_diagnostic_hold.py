@@ -1027,6 +1027,14 @@ def test_recompute_restores_a_terminal_case_consistently(db: psycopg.Connection)
                 case_version_after=SEEDED_VERSION + 1,
             ),
         )
+        # The lost projection update also lost the slot release that belongs
+        # with it: the case is still active in `case_record` and still holds
+        # the single-user slot.
+        cursor.execute("DELETE FROM active_experiment_slot")
+        cursor.execute(
+            "INSERT INTO active_experiment_slot (user_scope, case_id) VALUES ('single-user', %s)",
+            (case_id,),
+        )
     db.commit()
 
     enter_diagnostic_hold(
@@ -1044,6 +1052,11 @@ def test_recompute_restores_a_terminal_case_consistently(db: psycopg.Connection)
     assert facts.case_version == SEEDED_VERSION + 1, "the version agrees with the ledger"
     assert facts.terminal_locked_at is not None, "the terminal lock is taken"
     assert facts.diagnostic_hold is True, "the hold survives the repair"
+    with db.cursor() as cursor:
+        slot = cursor.execute(
+            "SELECT count(*) FROM active_experiment_slot WHERE case_id = %s", (case_id,)
+        ).fetchone()[0]
+    assert slot == 0, "a restored terminal case must not keep the single-user slot"
 
     # The restored terminal case refuses everything but the diagnostic fields.
     with db.cursor() as cursor, pytest.raises(psycopg.Error):
