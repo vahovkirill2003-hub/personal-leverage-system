@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from uuid import uuid1, uuid4
 
 import pytest
 from hypothesis import given
@@ -37,6 +38,12 @@ def test_identifiers_are_time_ordered() -> None:
 def test_negative_timestamp_is_refused() -> None:
     with pytest.raises(ValueError):
         uuid7(timestamp_ms=-1)
+
+
+@pytest.mark.parametrize("factory", [uuid4, uuid1])
+def test_identifiers_of_another_version_fail_the_database_predicate(factory) -> None:
+    """The schema admits UUIDv7 only; a random or MAC-based id is not a substitute."""
+    assert is_uuid7(factory()) is False
 
 
 @given(

@@ -40,6 +40,7 @@ from pls.state_machine.executive import (
     ProtocolMismatch,
     RuleNotExecutable,
     TriggerCommand,
+    command_fingerprint,
     execute_trigger,
     expense_authority,
     load_authoritative_context,
@@ -525,6 +526,8 @@ def _authorised_expense(
     with_expense: bool = True,
     requested_amount: int = 100,
     requested_purpose: str = "синтетическая цель",
+    requested_currency: str = "RUB",
+    expired: bool = False,
 ) -> UUID:
     """Insert one synthetic expense with its own consent and grant, and return its id."""
     intent_id, consent_id, grant_id, expense_id = uuid7(), uuid7(), uuid7(), uuid7()
@@ -593,10 +596,11 @@ def _authorised_expense(
             """
             INSERT INTO authority_grant
               (id, case_id, consent_id, scope_data, scope_amount, scope_currency,
-               scope_purpose, status)
-            VALUES (%s, %s, %s, '{}', 100, 'RUB', 'синтетическая цель', %s)
+               scope_purpose, status, valid_until)
+            VALUES (%s, %s, %s, '{}', 100, 'RUB', 'синтетическая цель', %s,
+                    CASE WHEN %s THEN now() - interval '1 hour' ELSE NULL END)
             """,
-            (grant_id, case_id, consent_id, grant_status),
+            (grant_id, case_id, consent_id, grant_status, expired),
         )
         if not with_expense:
             connection.commit()
@@ -606,13 +610,14 @@ def _authorised_expense(
             INSERT INTO expense
               (id, case_id, request_amount, request_currency, request_purpose, request_action_ref,
                request_risk, request_term, authorization_grant_id, consent_id)
-            VALUES (%s, %s, %s, 'RUB', %s, 'synthetic://action/1',
+            VALUES (%s, %s, %s, %s, %s, 'synthetic://action/1',
                     'низкий', 'разовый', %s, %s)
             """,
             (
                 expense_id,
                 case_id,
                 requested_amount,
+                requested_currency,
                 requested_purpose,
                 grant_id,
                 consent_id,
@@ -693,6 +698,27 @@ def test_a_purpose_outside_the_granted_scope_is_not_authorised(db: psycopg.Conne
         verdict = expense_authority(cursor, case_id, expense_id)
     assert verdict.authorised_on_modelled_terms is False
     assert "purpose" in verdict.reason
+
+
+def test_a_currency_outside_the_granted_scope_is_not_authorised(db: psycopg.Connection) -> None:
+    """The grant covers an amount in one currency; another currency is a different expense."""
+    case_id = seed_case(db, state="EXECUTION")
+    expense_id = _authorised_expense(db, case_id, requested_currency="USD")
+
+    with db.cursor() as cursor:
+        verdict = expense_authority(cursor, case_id, expense_id)
+    assert verdict.authorised_on_modelled_terms is False
+    assert "currency" in verdict.reason
+
+
+def test_an_expired_grant_is_not_an_authorisation(db: psycopg.Connection) -> None:
+    case_id = seed_case(db, state="EXECUTION")
+    expense_id = _authorised_expense(db, case_id, expired=True)
+
+    with db.cursor() as cursor:
+        verdict = expense_authority(cursor, case_id, expense_id)
+    assert verdict.authorised_on_modelled_terms is False
+    assert "expired" in verdict.reason
 
 
 def test_blocking_an_unapproved_expense_is_a_closed_route(db: psycopg.Connection) -> None:
@@ -1159,6 +1185,35 @@ def test_a_field_of_the_wrong_type_is_refused(db: psycopg.Connection) -> None:
                 payload=dismissal_payload(actual_system_time_sec="сорок две секунды"),
             ),
         )
+
+
+def test_a_missing_mandatory_field_writes_nothing(db: psycopg.Connection) -> None:
+    """A closed schema refuses an incomplete payload; it does not fill a default."""
+    case_id = seed_case(db)
+    payload = dismissal_payload()
+    del payload["reason"]
+    with pytest.raises(CommandRejected, match="mandatory field reason is absent"):
+        execute_trigger(
+            db,
+            TriggerCommand(
+                trigger_id="PRE_EXPERIMENT_DISMISSED",
+                actor_type="user",
+                idempotency_key="g9-missing",
+                case_id=case_id,
+                expected_case_version=1,
+                payload=payload,
+            ),
+        )
+    assert (
+        count(db, "SELECT count(*) FROM pre_experiment_dismissal WHERE case_id = %s", (case_id,))
+        == 0
+    )
+    assert (
+        count(
+            db, "SELECT count(*) FROM command_receipt WHERE idempotency_key = %s", ("g9-missing",)
+        )
+        == 0
+    )
 
 
 # --- diagnostic hold: the exceptions of `17 v0.4` §5 -----------------------
@@ -1859,6 +1914,59 @@ def test_a_receipt_from_an_earlier_fingerprint_version_is_not_replayed(
             )
             == 0
         )
+
+
+def test_a_receipt_naming_a_closed_rule_is_not_replayed(db: psycopg.Connection) -> None:
+    """A stored outcome is returned only while that rule still has a contract.
+
+    Replay answers from the receipt, so a rule that has since been closed would
+    otherwise keep succeeding under its old key. The refusal names the closed
+    route and writes nothing.
+    """
+    case_id = seed_case(db)
+    command = TriggerCommand(
+        trigger_id="PRE_EXPERIMENT_DISMISSED",
+        actor_type="user",
+        idempotency_key="closed-receipt",
+        case_id=case_id,
+        expected_case_version=1,
+        payload=dismissal_payload(),
+    )
+    with db.cursor() as cursor:
+        cursor.execute(
+            """
+            INSERT INTO command_receipt
+              (id, command_type, idempotency_key, case_id, actor_type, outcome_ref,
+               outcome_kind)
+            VALUES (%s, 'PRE_EXPERIMENT_DISMISSED', %s, %s, 'user', %s, 'applied')
+            """,
+            (
+                uuid7(),
+                command.idempotency_key,
+                case_id,
+                ExecutionResult(
+                    rule_id="R63",
+                    outcome_kind=OutcomeKind.ADMINISTRATIVE_DISPOSITION,
+                    case_id=case_id,
+                    event_id=uuid7(),
+                    transition_id=None,
+                    from_state="INTAKE",
+                    to_state=None,
+                    case_version_before=1,
+                    case_version_after=1,
+                    fingerprint=command_fingerprint(command),
+                ).as_receipt(),
+            ),
+        )
+    db.commit()
+
+    with pytest.raises(RuleNotExecutable, match="R63"):
+        execute_trigger(db, command)
+    assert (
+        count(db, "SELECT count(*) FROM pre_experiment_dismissal WHERE case_id = %s", (case_id,))
+        == 0
+    )
+    assert count(db, "SELECT count(*) FROM event WHERE case_id = %s", (case_id,)) == 1
 
 
 def test_a_payload_value_the_fingerprint_cannot_represent_is_refused() -> None:
