@@ -27,7 +27,7 @@ import pytest
 from pls.ids import uuid7
 from pls.state_machine import GuardRejected, load_case_facts
 from pls.state_machine.context import ResolutionContext
-from pls.state_machine.guard_expr import G
+from pls.state_machine.guard_expr import NO_GUARDS, G, any_of
 from pls.state_machine.rules import OutcomeKind, Routing, Rule
 from pls.state_machine.triggers import TRIGGERS
 
@@ -382,6 +382,65 @@ def test_a_routing_predicate_that_decides_nothing_refuses(db: psycopg.Connection
         facts = load_case_facts(cursor, case_id, lock=False)
     assert (facts.current_state, facts.case_version) == (HOME_STATE, 1)
     assert count(db, "SELECT count(*) FROM state_transition WHERE case_id = %s", (case_id,)) == 0
+
+
+def test_a_rule_that_names_no_guard_still_commits(db: psycopg.Connection, install) -> None:
+    """`17 v0.6` §1.3: `ВСЕ()` is one empty alternative — a satisfiable condition.
+
+    A row of `03` whose guard column names no `G`-identifier still has a basis.
+    Treating that as "no alternatives" would close every such rule.
+    """
+    from pls.state_machine.executive import execute_trigger
+
+    install(_rule(guards=NO_GUARDS, guard_text="строка без G-guard"))
+    case_id = seed_case(db)
+
+    result = execute_trigger(db, command_for(case_id, "mech-empty-guards"))
+
+    assert (result.from_state, result.to_state) == (HOME_STATE, "EXPERIMENT_CLOSURE")
+    with db.cursor() as cursor:
+        facts = load_case_facts(cursor, case_id, lock=False)
+    assert (facts.current_state, facts.case_version) == ("EXPERIMENT_CLOSURE", 2)
+    assert (
+        count(
+            db,
+            "SELECT count(*) FROM command_receipt WHERE idempotency_key = %s",
+            ("mech-empty-guards",),
+        )
+        == 1
+    )
+
+
+def test_a_rule_with_no_admissible_guard_set_refuses_before_any_write(
+    db: psycopg.Connection, install
+) -> None:
+    """`17 v0.6` §1.3: `ЛЮБОЕ()` is an empty list of alternatives — unsatisfiable.
+
+    Mixing this with the empty-guard case would let a rule with no admissible
+    basis commit, which is the defect SGV-4 exists to keep closed.
+    """
+    from pls.state_machine.executive import execute_trigger
+
+    install(_rule(guards=any_of(), guard_text="нет допустимого основания"))
+    case_id = seed_case(db)
+    events_before = count(db, "SELECT count(*) FROM event WHERE case_id = %s", (case_id,))
+
+    with pytest.raises(GuardRejected, match="NO_ADMISSIBLE_SET"):
+        execute_trigger(db, command_for(case_id, "mech-no-basis"))
+
+    with db.cursor() as cursor:
+        facts = load_case_facts(cursor, case_id, lock=False)
+    assert (facts.current_state, facts.case_version) == (HOME_STATE, 1)
+    assert count(db, "SELECT count(*) FROM event WHERE case_id = %s", (case_id,)) == events_before
+    assert count(db, "SELECT count(*) FROM state_transition WHERE case_id = %s", (case_id,)) == 0
+    assert (
+        count(
+            db,
+            "SELECT count(*) FROM command_receipt WHERE idempotency_key = %s",
+            ("mech-no-basis",),
+        )
+        == 0
+    )
 
 
 def test_the_caller_cannot_steer_the_route(db: psycopg.Connection, install) -> None:
