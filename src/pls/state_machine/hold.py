@@ -446,6 +446,14 @@ def recompute_projection(
                 """,
                 (to_state, status, ledger_version, revision_id, terminal, case_id),
             )
+            # The transition protocol releases the slot in the same commit that
+            # makes the case terminal (`14 v0.5` §3.1). A projection that lagged
+            # behind a terminal ledger row never ran that release, so bringing
+            # the case to the ledger without deleting the slot would leave a
+            # terminal case holding the single-user slot: no later command can
+            # free it, because the restored case is locked.
+            if terminal:
+                cursor.execute("DELETE FROM active_experiment_slot WHERE case_id = %s", (case_id,))
 
     return HoldOutcome(case_id, event_id, ledger_version, "")
 

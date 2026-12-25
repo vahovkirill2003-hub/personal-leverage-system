@@ -2036,6 +2036,52 @@ def test_an_ordinary_dismissal_on_an_objective_ground_still_runs(
     assert case_snapshot(db, case_id) == before
 
 
+def test_dismissal_under_the_worker_role_releases_the_slot(db: psycopg.Connection) -> None:
+    """The command executor is `pls_worker`, and releasing the slot is a DELETE.
+
+    Tests that run as the schema owner never saw the missing privilege: the
+    owner can delete any row. Under the role that actually executes commands,
+    the dismissal commit used to fail on `DELETE FROM active_experiment_slot`
+    and roll back, leaving the entry open and the slot occupied.
+    """
+    case_id = seed_case(db)
+    with db.cursor() as cursor:
+        cursor.execute("DELETE FROM active_experiment_slot")
+        cursor.execute(
+            "INSERT INTO active_experiment_slot (user_scope, case_id) VALUES ('single-user', %s)",
+            (case_id,),
+        )
+    db.commit()
+
+    db.execute("SET ROLE pls_worker")
+    db.commit()
+    try:
+        result = execute_trigger(
+            db,
+            TriggerCommand(
+                trigger_id="PRE_EXPERIMENT_DISMISSED",
+                actor_type="user",
+                idempotency_key=f"worker-dismiss-{uuid7()}",
+                case_id=case_id,
+                expected_case_version=1,
+                payload=dismissal_payload(),
+            ),
+        )
+    finally:
+        db.rollback()
+        db.execute("RESET ROLE")
+        db.commit()
+
+    assert result.rule_id == "R03"
+    assert (
+        count(db, "SELECT count(*) FROM pre_experiment_dismissal WHERE case_id = %s", (case_id,))
+        == 1
+    )
+    assert (
+        count(db, "SELECT count(*) FROM active_experiment_slot WHERE case_id = %s", (case_id,)) == 0
+    )
+
+
 def test_the_dismissal_records_the_event_that_happened(db: psycopg.Connection) -> None:
     """The ledger names the event, the dismissal row names the disposition.
 
