@@ -1145,6 +1145,78 @@ def test_an_undeclared_payload_field_rejects_the_whole_input(db: psycopg.Connect
     )
 
 
+def test_a_boolean_is_not_accepted_as_a_duration(db: psycopg.Connection) -> None:
+    """`bool` subclasses `int`, so `True` used to pass a numeric field check.
+
+    `14 v0.5` stores `actual_system_time_sec` as a non-negative number. A boolean
+    is a different command, and the schema refuses it before any row is written
+    (`17 v0.6` §3.1).
+    """
+    case_id = seed_case(db)
+    with pytest.raises(CommandRejected, match="actual_system_time_sec must be"):
+        execute_trigger(
+            db,
+            TriggerCommand(
+                trigger_id="PRE_EXPERIMENT_DISMISSED",
+                actor_type="system",
+                idempotency_key=f"bool-duration-{uuid7()}",
+                case_id=case_id,
+                expected_case_version=1,
+                payload=dismissal_payload(actual_system_time_sec=True),
+            ),
+        )
+    assert (
+        count(db, "SELECT count(*) FROM pre_experiment_dismissal WHERE case_id = %s", (case_id,))
+        == 0
+    )
+
+
+def test_a_negative_duration_is_refused_before_the_database_check(
+    db: psycopg.Connection,
+) -> None:
+    """The stored column requires `actual_system_time_sec >= 0`."""
+    case_id = seed_case(db)
+    with pytest.raises(CommandRejected, match="actual_system_time_sec must be at least 0"):
+        execute_trigger(
+            db,
+            TriggerCommand(
+                trigger_id="PRE_EXPERIMENT_DISMISSED",
+                actor_type="system",
+                idempotency_key=f"negative-duration-{uuid7()}",
+                case_id=case_id,
+                expected_case_version=1,
+                payload=dismissal_payload(actual_system_time_sec=-1),
+            ),
+        )
+    assert (
+        count(db, "SELECT count(*) FROM pre_experiment_dismissal WHERE case_id = %s", (case_id,))
+        == 0
+    )
+
+
+def test_an_unknown_depth_level_is_refused_before_creation(db: psycopg.Connection) -> None:
+    """`14 v0.5` §3.1 admits only `min`, `std` and `elevated`."""
+    release_slot(db)
+    before = count(db, "SELECT count(*) FROM case_record", ())
+    with pytest.raises(CommandRejected, match="depth_level must be one of"):
+        execute_trigger(
+            db,
+            TriggerCommand(
+                trigger_id="CASE_SUBMITTED",
+                actor_type="user",
+                idempotency_key=f"bad-depth-{uuid7()}",
+                payload={
+                    "message_ref": "synthetic://message/depth",
+                    "materials_ref": "synthetic://materials/depth",
+                    "baseline_ref": "synthetic://baseline/depth",
+                    "timezone": "UTC",
+                    "depth_level": "deep",
+                },
+            ),
+        )
+    assert count(db, "SELECT count(*) FROM case_record", ()) == before
+
+
 def test_a_field_of_the_wrong_type_is_refused(db: psycopg.Connection) -> None:
     case_id = seed_case(db)
     with pytest.raises(CommandRejected):

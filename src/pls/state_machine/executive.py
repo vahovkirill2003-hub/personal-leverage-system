@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from dataclasses import replace as dataclasses_replace
@@ -310,12 +311,41 @@ class ExecutionResult:
 # --- command schemas (§3.1 п. 4) -------------------------------------------
 
 
+def _field_types(field_type: type | tuple[type, ...]) -> tuple[type, ...]:
+    return field_type if isinstance(field_type, tuple) else (field_type,)
+
+
+def _is_numeric_field(field_type: type | tuple[type, ...]) -> bool:
+    return any(item in (int, float) for item in _field_types(field_type))
+
+
+def _matches_field_type(value: object, field_type: type | tuple[type, ...]) -> bool:
+    """`bool` is a subclass of `int`, so a bare `isinstance` accepts `True` as a number.
+
+    A command schema names the admitted types. A boolean is admitted only when
+    the field itself asks for `bool`; otherwise `True` would be stored as `1`
+    and a later reader could not tell the caller's value from a real count.
+    """
+    types = _field_types(field_type)
+    if isinstance(value, bool) and bool not in types:
+        return False
+    return isinstance(value, field_type)
+
+
 @dataclass(frozen=True)
 class Field:
-    """One field of a command schema: its type and whether it is mandatory."""
+    """One field of a command schema: its type and whether it is mandatory.
+
+    `choices` and `minimum` carry constraints the stored row already enforces
+    (`14 v0.5` §3.1 `depth_level`, `pre_experiment_dismissal.actual_system_time_sec`).
+    Checking them here refuses the command before any row is read or written
+    (`17 v0.6` §3.1), instead of leaving the refusal to a database CHECK.
+    """
 
     type: type | tuple[type, ...]
     required: bool = True
+    choices: frozenset[str] | None = None
+    minimum: float | None = None
 
 
 @dataclass(frozen=True)
@@ -340,9 +370,20 @@ class CommandSchema:
                 if field.required:
                     raise CommandRejected(f"{rule_id}: mandatory field {name} is absent")
                 continue
-            if not isinstance(payload[name], field.type):
+            value = payload[name]
+            if not _matches_field_type(value, field.type):
                 expected = getattr(field.type, "__name__", str(field.type))
                 raise CommandRejected(f"{rule_id}: field {name} must be {expected}")
+            if field.choices is not None and value not in field.choices:
+                admitted = ", ".join(sorted(field.choices))
+                raise CommandRejected(f"{rule_id}: field {name} must be one of {admitted}")
+            if field.minimum is not None and _is_numeric_field(field.type):
+                if isinstance(value, float) and not math.isfinite(value):
+                    raise CommandRejected(f"{rule_id}: field {name} must be a finite number")
+                if value < field.minimum:  # type: ignore[operator]
+                    raise CommandRejected(
+                        f"{rule_id}: field {name} must be at least {field.minimum:g}"
+                    )
 
 
 #: `03 v2.2` §5, `G27`: the closed list of grounds on which an entry may be
@@ -365,7 +406,7 @@ DISMISSAL_SCHEMA = CommandSchema(
         "ground": Field(str),
         "original_request_ref": Field(str),
         "reason": Field(str),
-        "actual_system_time_sec": Field((int, float)),
+        "actual_system_time_sec": Field((int, float), minimum=0),
         "user_confirmation_event_id": Field(UUID, required=False),
     }
 )
@@ -376,7 +417,7 @@ CREATION_SCHEMA = CommandSchema(
         "materials_ref": Field(str),
         "baseline_ref": Field(str),
         "timezone": Field(str),
-        "depth_level": Field(str, required=False),
+        "depth_level": Field(str, required=False, choices=frozenset({"min", "std", "elevated"})),
     }
 )
 
