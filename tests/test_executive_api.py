@@ -26,6 +26,7 @@ import pytest
 from pls.ids import uuid7
 from pls.state_machine import (
     DiagnosticHoldActive,
+    GuardRejected,
     TerminalLocked,
     VersionConflict,
     load_case_facts,
@@ -44,7 +45,7 @@ from pls.state_machine.executive import (
     expense_authority,
     load_authoritative_context,
 )
-from pls.state_machine.resolver import resolve
+from pls.state_machine.resolver import NoRuleApplies, resolve
 from pls.state_machine.rules import OutcomeKind
 from pls.state_machine.triggers import UnknownTrigger
 
@@ -267,6 +268,37 @@ def test_the_slot_is_not_the_mark_of_a_dismissal(db: psycopg.Connection) -> None
         facts = load_case_facts(cursor, case_id, lock=False)
         context = load_authoritative_context(cursor, facts)
     assert context.planning_entered is False  # no dismissal was inferred from the missing slot
+
+
+def test_late_evidence_is_refused_on_a_case_that_is_not_terminal(
+    db: psycopg.Connection,
+) -> None:
+    """R77 and `G26` apply to a terminal case only (`03 v2.2` §16.1, §5).
+
+    Admitting the same payload on a live case would write `late_evidence` and
+    an annotation event against a case that is still running.
+    """
+    case_id = seed_case(db)
+    with pytest.raises(NoRuleApplies):
+        execute_trigger(
+            db,
+            TriggerCommand(
+                trigger_id="LATE_EXTERNAL_RESPONSE_RECEIVED",
+                actor_type="system",
+                idempotency_key="late-live",
+                case_id=case_id,
+                expected_case_version=1,
+                payload=late_evidence_payload(),
+            ),
+        )
+    assert (
+        count(db, "SELECT count(*) FROM late_evidence WHERE terminal_case_id = %s", (case_id,)) == 0
+    )
+    assert count(db, "SELECT count(*) FROM evidence WHERE case_id = %s", (case_id,)) == 0
+    assert (
+        count(db, "SELECT count(*) FROM command_receipt WHERE idempotency_key = %s", ("late-live",))
+        == 0
+    )
 
 
 def test_late_evidence_annotates_a_terminal_case_without_touching_it(
@@ -695,6 +727,186 @@ def test_a_purpose_outside_the_granted_scope_is_not_authorised(db: psycopg.Conne
     assert "purpose" in verdict.reason
 
 
+def test_a_grant_without_an_amount_scope_is_not_an_authorisation(db: psycopg.Connection) -> None:
+    """`scope_amount` is nullable; a grant that names no ceiling covers nothing."""
+    case_id = seed_case(db, state="EXECUTION")
+    expense_id = _authorised_expense(db, case_id)
+    # The grant's scope is immutable after insert, so the unbounded grant is
+    # written as a second expense of the same case rather than patched in place.
+    unbounded_id = uuid7()
+    intent_id, consent_id, grant_id = uuid7(), uuid7(), uuid7()
+    with db.cursor() as cursor:
+        cursor.execute("SELECT id FROM dossier WHERE case_id = %s", (case_id,))
+        dossier_id = cursor.fetchone()[0]
+        content_hash = f"{uuid7().hex}{uuid7().hex}"
+        revision_id = uuid7()
+        cursor.execute(
+            """
+            INSERT INTO dossier_revision
+              (id, dossier_id, revision_number, content_hash, materiality, published_at)
+            VALUES (
+              %s, %s,
+              (SELECT COALESCE(MAX(revision_number), 0) + 1
+               FROM dossier_revision WHERE dossier_id = %s),
+              %s, 'material', now()
+            )
+            """,
+            (revision_id, dossier_id, dossier_id, content_hash),
+        )
+        cursor.execute(
+            """
+            INSERT INTO decision_intent
+              (id, token_hash, idempotency_key, case_id, revision_id, content_hash, kind,
+               subject_refs, amount, currency, purpose, shown_risks_ref, allowed_responses,
+               expires_at, nonce)
+            VALUES (%s, %s, %s, %s, %s, %s, 'expense', '{}', 100, 'RUB',
+                    'синтетическая цель', 'synthetic://risks/1', '[]',
+                    now() + interval '1 day', 'n1')
+            """,
+            (
+                intent_id,
+                f"{uuid7().hex}{uuid7().hex}",
+                f"intent-{intent_id}",
+                case_id,
+                revision_id,
+                content_hash,
+            ),
+        )
+        cursor.execute(
+            """
+            INSERT INTO consent
+              (id, case_id, decision_intent_id, revision_id, content_hash, subject,
+               shown_risks_ref, decided_at)
+            VALUES (%s, %s, %s, %s, %s, 'расход', 'synthetic://risks/1', now())
+            """,
+            (consent_id, case_id, intent_id, revision_id, content_hash),
+        )
+        cursor.execute(
+            """
+            INSERT INTO authority_grant
+              (id, case_id, consent_id, scope_data, scope_amount, scope_currency,
+               scope_purpose, status)
+            VALUES (%s, %s, %s, '{}', NULL, 'RUB', 'синтетическая цель', 'active')
+            """,
+            (grant_id, case_id, consent_id),
+        )
+        cursor.execute(
+            """
+            INSERT INTO expense
+              (id, case_id, request_amount, request_currency, request_purpose, request_action_ref,
+               request_risk, request_term, authorization_grant_id, consent_id)
+            VALUES (%s, %s, 100, 'RUB', 'синтетическая цель', 'synthetic://action/1',
+                    'низкий', 'разовый', %s, %s)
+            """,
+            (unbounded_id, case_id, grant_id, consent_id),
+        )
+    db.commit()
+
+    with db.cursor() as cursor:
+        authorised = expense_authority(cursor, case_id, expense_id)
+        verdict = expense_authority(cursor, case_id, unbounded_id)
+    assert authorised.authorised_on_modelled_terms is True
+    assert verdict.expense_exists is True
+    assert verdict.authorised_on_modelled_terms is False
+    assert "amount" in verdict.reason
+
+
+def _expense_on_another_cases_authority(
+    connection: psycopg.Connection, expense_case: UUID, authority_case: UUID
+) -> UUID:
+    """An expense of one case whose consent and grant belong to another.
+
+    The schema ties the grant to the consent (`fk_expense_grant_consent`) and
+    each row to *a* case, but it does not require those cases to be the same.
+    The loader is what refuses that pairing (`PLS-009`).
+    """
+    intent_id, consent_id, grant_id, expense_id = uuid7(), uuid7(), uuid7(), uuid7()
+    dossier_id, revision_id = uuid7(), uuid7()
+    content_hash = f"{uuid7().hex}{uuid7().hex}"
+    with connection.cursor() as cursor:
+        cursor.execute(
+            "INSERT INTO dossier (id, case_id) VALUES (%s, %s)",
+            (dossier_id, authority_case),
+        )
+        cursor.execute(
+            """
+            INSERT INTO dossier_revision
+              (id, dossier_id, revision_number, content_hash, materiality, published_at)
+            VALUES (%s, %s, 1, %s, 'material', now())
+            """,
+            (revision_id, dossier_id, content_hash),
+        )
+        cursor.execute(
+            """
+            INSERT INTO decision_intent
+              (id, token_hash, idempotency_key, case_id, revision_id, content_hash, kind,
+               subject_refs, amount, currency, purpose, shown_risks_ref, allowed_responses,
+               expires_at, nonce)
+            VALUES (%s, %s, %s, %s, %s, %s, 'expense', '{}', 100, 'RUB',
+                    'синтетическая цель', 'synthetic://risks/1', '[]',
+                    now() + interval '1 day', 'n1')
+            """,
+            (
+                intent_id,
+                f"{uuid7().hex}{uuid7().hex}",
+                f"intent-{intent_id}",
+                authority_case,
+                revision_id,
+                content_hash,
+            ),
+        )
+        cursor.execute(
+            """
+            INSERT INTO consent
+              (id, case_id, decision_intent_id, revision_id, content_hash, subject,
+               shown_risks_ref, decided_at)
+            VALUES (%s, %s, %s, %s, %s, 'расход', 'synthetic://risks/1', now())
+            """,
+            (consent_id, authority_case, intent_id, revision_id, content_hash),
+        )
+        cursor.execute(
+            """
+            INSERT INTO authority_grant
+              (id, case_id, consent_id, scope_data, scope_amount, scope_currency,
+               scope_purpose, status)
+            VALUES (%s, %s, %s, '{}', 100, 'RUB', 'синтетическая цель', 'active')
+            """,
+            (grant_id, authority_case, consent_id),
+        )
+        cursor.execute(
+            """
+            INSERT INTO expense
+              (id, case_id, request_amount, request_currency, request_purpose, request_action_ref,
+               request_risk, request_term, authorization_grant_id, consent_id)
+            VALUES (%s, %s, 100, 'RUB', 'синтетическая цель', 'synthetic://action/1',
+                    'низкий', 'разовый', %s, %s)
+            """,
+            (expense_id, expense_case, grant_id, consent_id),
+        )
+    connection.commit()
+    return expense_id
+
+
+def test_authority_of_another_case_does_not_authorise_this_expense(
+    db: psycopg.Connection,
+) -> None:
+    """`PLS-009`: the grant and the consent must belong to the expense's own case.
+
+    The foreign key admits the pairing, so a loader that only checked "an active
+    grant covers these terms" would treat another case's authority as this
+    expense's. The refusal has to name the case mismatch.
+    """
+    expense_case = seed_case(db, state="EXECUTION")
+    authority_case = seed_case(db, state="EXECUTION")
+    expense_id = _expense_on_another_cases_authority(db, expense_case, authority_case)
+
+    with db.cursor() as cursor:
+        verdict = expense_authority(cursor, expense_case, expense_id)
+    assert verdict.expense_exists is True
+    assert verdict.authorised_on_modelled_terms is False
+    assert "another case" in verdict.reason
+
+
 def test_blocking_an_unapproved_expense_is_a_closed_route(db: psycopg.Connection) -> None:
     """R74 is closed: its fourth mandatory record has no representation.
 
@@ -794,6 +1006,58 @@ def test_a_multi_target_rule_is_closed_rather_than_steered_from_outside() -> Non
 
 
 # --- the conditions `03` states in prose are checked -----------------------
+
+
+def test_a_dismissal_is_refused_once_planning_is_on_the_ledger(db: psycopg.Connection) -> None:
+    """`G27`: Planning having begun is a ledger fact, not the current projection.
+
+    The projection can still say `INTAKE` after a rewind; the transition into
+    `EXPERIMENT_PLANNING` is what makes the entry no longer dismissible.
+    """
+    case_id = seed_case(db)
+    event_id = uuid7()
+    with db.cursor() as cursor:
+        cursor.execute(
+            """
+            INSERT INTO event (id, case_id, type, actor_type, occurred_at)
+            VALUES (%s, %s, 'PLAN_COMPLETED', 'system', now())
+            """,
+            (event_id, case_id),
+        )
+        cursor.execute(
+            """
+            INSERT INTO state_transition
+              (id, case_id, event_id, from_state, to_state, guard_results_ref,
+               case_version_before, case_version_after)
+            VALUES (%s, %s, %s, 'INTAKE', 'EXPERIMENT_PLANNING', '[]', 1, 2)
+            """,
+            (uuid7(), case_id, event_id),
+        )
+    db.commit()
+
+    with db.cursor() as cursor:
+        facts = load_case_facts(cursor, case_id, lock=False)
+        context = load_authoritative_context(cursor, facts)
+    assert facts.current_state == "INTAKE"
+    assert context.planning_entered is True
+
+    with pytest.raises(GuardRejected) as raised:
+        execute_trigger(
+            db,
+            TriggerCommand(
+                trigger_id="PRE_EXPERIMENT_DISMISSED",
+                actor_type="user",
+                idempotency_key="g-planning",
+                case_id=case_id,
+                expected_case_version=1,
+                payload=dismissal_payload(),
+            ),
+        )
+    assert "G27_PRE_EXPERIMENT_DISMISSIBLE" in str(raised.value)
+    assert (
+        count(db, "SELECT count(*) FROM pre_experiment_dismissal WHERE case_id = %s", (case_id,))
+        == 0
+    )
 
 
 def test_a_dismissal_without_an_admissible_ground_is_refused(db: psycopg.Connection) -> None:
