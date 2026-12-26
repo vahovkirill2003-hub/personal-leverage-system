@@ -1,10 +1,16 @@
 import asyncio
+import os
 
+import psycopg
+import pytest
 from fastapi import Response, status
 
 from pls import health
 from pls.health import ReadinessResult
 from pls.processes import web
+
+TEST_DATABASE_URL = os.environ.get("PLS_TEST_DATABASE_URL", "")
+EXPECTED_HEAD = "0007_monitor_hold_notification"
 
 
 def test_liveness_has_no_external_dependencies(monkeypatch) -> None:
@@ -79,3 +85,33 @@ def test_ready_endpoint_returns_503_when_readiness_fails(monkeypatch) -> None:
 
     assert response.status_code == status.HTTP_503_SERVICE_UNAVAILABLE
     assert payload["status"] == "not_ready"
+
+
+@pytest.mark.skipif(
+    not TEST_DATABASE_URL,
+    reason="PLS_TEST_DATABASE_URL is required for the live readiness checks",
+)
+def test_readiness_refuses_more_than_one_applied_migration_head(
+    migrated_database: str,
+) -> None:
+    """Readiness requires exactly the declared head, not a schema with another."""
+    extra_head = "0000_second_head"
+    connection = psycopg.connect(migrated_database, autocommit=True)
+    try:
+        with connection.cursor() as cursor:
+            cursor.execute("DELETE FROM alembic_version WHERE version_num = %s", (extra_head,))
+            cursor.execute("INSERT INTO alembic_version (version_num) VALUES (%s)", (extra_head,))
+        database_ready, migrations_ready = asyncio.run(
+            health._database_and_migrations_ready(
+                {
+                    "DATABASE_URL": migrated_database,
+                    "PLS_EXPECTED_MIGRATION_HEAD": EXPECTED_HEAD,
+                }
+            )
+        )
+        assert database_ready is True
+        assert migrations_ready is False
+    finally:
+        with connection.cursor() as cursor:
+            cursor.execute("DELETE FROM alembic_version WHERE version_num = %s", (extra_head,))
+        connection.close()

@@ -24,6 +24,11 @@ from pls.event_ledger import (
 )
 from pls.ids import uuid7
 from pls.observability import invariant_monitor
+from pls.observability.integrity_checks import (
+    check_content_hashes,
+    check_revision_pointer,
+    scan,
+)
 from pls.state_machine import (
     DiagnosticHoldActive,
     TransitionCommand,
@@ -1298,6 +1303,177 @@ def test_a_case_without_any_ledger_is_reported_as_diverging(
     assert len(found) == 1
     assert found[0].code is DivergenceCode.PROJECTION_VS_LEDGER
     assert "no ledger transitions" in found[0].detail
+
+
+def _seed_published_revision(
+    connection: psycopg.Connection, case_id: UUID, *, revision_number: int = 1
+) -> tuple[UUID, UUID, str]:
+    dossier_id, revision_id = uuid7(), uuid7()
+    content_hash = f"{uuid7().hex}{uuid7().hex}"
+    with connection.cursor() as cursor:
+        cursor.execute(
+            """
+            INSERT INTO dossier (id, case_id) VALUES (%s, %s)
+            ON CONFLICT (case_id) DO NOTHING
+            """,
+            (dossier_id, case_id),
+        )
+        cursor.execute("SELECT id FROM dossier WHERE case_id = %s", (case_id,))
+        dossier_id = cursor.fetchone()[0]
+        cursor.execute(
+            """
+            INSERT INTO dossier_revision
+              (id, dossier_id, revision_number, content_hash, materiality, published_at)
+            VALUES (%s, %s, %s, %s, 'material', now())
+            """,
+            (revision_id, dossier_id, revision_number, content_hash),
+        )
+    connection.commit()
+    return dossier_id, revision_id, content_hash
+
+
+def test_the_revision_pointer_ignores_a_later_unpublished_revision(
+    db: psycopg.Connection,
+) -> None:
+    """`14` §10.2 compares against the latest *published* revision.
+
+    A draft numbered above the published one is not yet the case's current
+    revision. Treating it as such would hold a healthy case.
+    """
+    case_id = seed_case(db)
+    dossier_id, published_id, _ = _seed_published_revision(db, case_id)
+    with db.cursor() as cursor:
+        cursor.execute(
+            "UPDATE case_record SET current_revision_id = %s, case_version = 3 WHERE id = %s",
+            (published_id, case_id),
+        )
+        cursor.execute(
+            """
+            INSERT INTO dossier_revision
+              (id, dossier_id, revision_number, content_hash, materiality, published_at)
+            VALUES (%s, %s, 2, %s, 'material', NULL)
+            """,
+            (uuid7(), dossier_id, f"{uuid7().hex}{uuid7().hex}"),
+        )
+        found = check_revision_pointer(cursor, case_id)
+    db.commit()
+    assert found == []
+
+
+def test_the_revision_pointer_reports_a_case_left_on_an_older_publication(
+    db: psycopg.Connection,
+) -> None:
+    case_id = seed_case(db)
+    _, first_id, _ = _seed_published_revision(db, case_id)
+    _, latest_id, _ = _seed_published_revision(db, case_id, revision_number=2)
+    with db.cursor() as cursor:
+        cursor.execute(
+            "UPDATE case_record SET current_revision_id = %s, case_version = 3 WHERE id = %s",
+            (first_id, case_id),
+        )
+        found = check_revision_pointer(cursor, case_id)
+    db.commit()
+    assert len(found) == 1
+    assert found[0].code is DivergenceCode.REVISION_POINTER
+    assert str(latest_id) in found[0].detail
+    assert found[0].case_id == case_id
+
+
+def test_a_gate_hash_that_diverges_from_its_revision_is_reported(
+    db: psycopg.Connection,
+) -> None:
+    """The hash check is the remaining defence if the revision-hash FK ever fails.
+
+    Under the migrated schema the foreign key refuses the mismatch, so the test
+    drops that constraint inside a transaction and rolls the DDL back afterwards.
+    """
+    case_id = seed_case(db)
+    _, revision_id, revision_hash = _seed_published_revision(db, case_id)
+    attempt_id, record_id = uuid7(), uuid7()
+    foreign_hash = "b" * 64
+    assert foreign_hash != revision_hash
+
+    try:
+        with db.cursor() as cursor:
+            cursor.execute("ALTER TABLE gate_record DROP CONSTRAINT fk_gate_record_revision_hash")
+            cursor.execute(
+                """
+                INSERT INTO gate_attempt
+                  (id, case_id, gate_type, mode, revision_id, content_hash,
+                   criteria_version, status)
+                VALUES (%s, %s, 'TR', 'INITIAL', %s, %s, 'synthetic-v1', 'completed')
+                """,
+                (attempt_id, case_id, revision_id, revision_hash),
+            )
+            cursor.execute(
+                """
+                INSERT INTO gate_record
+                  (id, gate_attempt_id, gate_type, mode, case_id, revision_id, content_hash,
+                   result, criteria_version)
+                VALUES (%s, %s, 'TR', 'INITIAL', %s, %s, %s,
+                        'TECH_REVIEW_RETURNED', 'synthetic-v1')
+                """,
+                (record_id, attempt_id, case_id, revision_id, foreign_hash),
+            )
+            found = check_content_hashes(cursor, case_id)
+        assert len(found) == 1
+        assert found[0].code is DivergenceCode.CONTENT_HASH
+        assert str(record_id) in found[0].detail
+    finally:
+        db.rollback()
+        with db.cursor() as cursor:
+            cursor.execute(
+                """
+                SELECT 1 FROM pg_constraint
+                WHERE conname = 'fk_gate_record_revision_hash'
+                """
+            )
+            assert cursor.fetchone() == (1,), "the revision-hash FK must be restored"
+
+
+def test_a_matching_gate_hash_is_not_reported(db: psycopg.Connection) -> None:
+    case_id = seed_case(db)
+    _, revision_id, content_hash = _seed_published_revision(db, case_id)
+    attempt_id = uuid7()
+    with db.cursor() as cursor:
+        cursor.execute(
+            """
+            INSERT INTO gate_attempt
+              (id, case_id, gate_type, mode, revision_id, content_hash,
+               criteria_version, status)
+            VALUES (%s, %s, 'TR', 'INITIAL', %s, %s, 'synthetic-v1', 'completed')
+            """,
+            (attempt_id, case_id, revision_id, content_hash),
+        )
+        cursor.execute(
+            """
+            INSERT INTO gate_record
+              (id, gate_attempt_id, gate_type, mode, case_id, revision_id, content_hash,
+               result, criteria_version)
+            VALUES (%s, %s, 'TR', 'INITIAL', %s, %s, %s,
+                    'TECH_REVIEW_PASSED', 'synthetic-v1')
+            """,
+            (uuid7(), attempt_id, case_id, revision_id, content_hash),
+        )
+        found = check_content_hashes(cursor, case_id)
+    db.commit()
+    assert found == []
+
+
+def test_a_scoped_scan_does_not_report_another_cases_divergence(
+    db: psycopg.Connection,
+) -> None:
+    """Hold commands re-check exactly the case they hold (`14` §10.2)."""
+    healthy = seed_case(db)
+    diverging = seed_case_without_ledger(db)
+    with db.cursor() as cursor:
+        scoped_healthy = scan(cursor, healthy)
+        scoped_diverging = scan(cursor, diverging)
+    db.rollback()
+    assert scoped_healthy == []
+    assert len(scoped_diverging) == 1
+    assert scoped_diverging[0].case_id == diverging
+    assert scoped_diverging[0].code is DivergenceCode.PROJECTION_VS_LEDGER
 
 
 def test_a_lost_ledger_cannot_be_cleared_by_registering_a_defect(
