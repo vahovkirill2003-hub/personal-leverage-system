@@ -680,9 +680,66 @@ def test_tb11_monitor_role_can_set_a_hold_and_nothing_more(db: psycopg.Connectio
         )
         rejects(db, "UPDATE case_record SET case_version = 99 WHERE id = %s", (case_id,))
         rejects(db, "DELETE FROM event WHERE id = %s", (event_id,))
+        # Column UPDATE cannot tell placing a hold from lifting one. Exit is an
+        # admin command (`17` §5); the monitor clearing the flag would unfreeze
+        # a case the integrity contour had stopped.
+        rejects(
+            db,
+            "UPDATE case_record SET diagnostic_hold = false, reason_event_id = NULL WHERE id = %s",
+            (case_id,),
+        )
     finally:
         db.execute("RESET ROLE")
 
     assert db.execute(
         "SELECT diagnostic_hold, case_version FROM case_record WHERE id = %s", (case_id,)
     ).fetchone() == (True, 0)
+
+
+def test_monitor_cannot_lift_a_diagnostic_hold(db: psycopg.Connection) -> None:
+    """A compromised monitor must not undo a hold it, or an admin, placed."""
+    case_id = uid(403)
+    insert_case(db, case_id)
+    event_id = uid(404)
+    db.execute(
+        """
+        INSERT INTO event (id, case_id, type, actor_type, actor_id, occurred_at)
+        VALUES (%s, %s, 'DIAGNOSTIC_HOLD_ENTERED', 'admin', 'operator', now())
+        """,
+        (event_id, case_id),
+    )
+    db.execute(
+        "UPDATE case_record SET diagnostic_hold = true, reason_event_id = %s WHERE id = %s",
+        (event_id, case_id),
+    )
+
+    db.execute("SET ROLE pls_monitor")
+    try:
+        rejects(
+            db,
+            "UPDATE case_record SET diagnostic_hold = false, reason_event_id = NULL WHERE id = %s",
+            (case_id,),
+        )
+        rejects(
+            db,
+            "UPDATE case_record SET diagnostic_hold = false WHERE id = %s",
+            (case_id,),
+        )
+    finally:
+        db.execute("RESET ROLE")
+
+    hold, reason = db.execute(
+        "SELECT diagnostic_hold, reason_event_id FROM case_record WHERE id = %s",
+        (case_id,),
+    ).fetchone()
+    assert hold is True
+    assert str(reason) == event_id
+
+    # The admin/worker path that exits a hold is unchanged.
+    db.execute(
+        "UPDATE case_record SET diagnostic_hold = false, reason_event_id = NULL WHERE id = %s",
+        (case_id,),
+    )
+    assert db.execute(
+        "SELECT diagnostic_hold FROM case_record WHERE id = %s", (case_id,)
+    ).fetchone() == (False,)
